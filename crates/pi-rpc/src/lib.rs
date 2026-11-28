@@ -11,6 +11,7 @@
 pub mod client;
 pub mod config;
 mod io_util;
+pub mod login;
 pub mod protocol;
 pub mod resources;
 pub mod sessions;

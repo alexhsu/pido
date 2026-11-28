@@ -100,6 +100,156 @@ pub fn auth_remove_provider(agent_dir: &Path, provider: &str) -> Result<bool, St
     Ok(true)
 }
 
+/// pi's built-in provider registry, as of 1.6.0: an id outside this list is
+/// a custom provider and needs a `providers.<id>` entry in models.json
+/// (baseUrl + api + models) before its models are selectable.
+pub const KNOWN_PROVIDER_IDS: &[&str] = &[
+    "amazon-bedrock",
+    "ant-ling",
+    "anthropic",
+    "azure",
+    "baseten",
+    "cerebras",
+    "cloudflare-ai-gateway",
+    "cloudflare-workers-ai",
+    "deepseek",
+    "fireworks",
+    "github-copilot",
+    "google",
+    "google-vertex",
+    "groq",
+    "huggingface",
+    "kimi-coding",
+    "meta",
+    "minimax",
+    "minimax-cn",
+    "mistral",
+    "moonshotai",
+    "moonshotai-cn",
+    "nvidia",
+    "openai",
+    "openai-codex",
+    "opencode",
+    "opencode-go",
+    "openrouter",
+    "qwen-token-plan",
+    "qwen-token-plan-cn",
+    "qwen-token-plan-individual",
+    "qwen-token-plan-individual-cn",
+    "together",
+    "typesafe",
+    "vercel-ai-gateway",
+    "xai",
+    "xiaomi",
+    "xiaomi-token-plan-ams",
+    "xiaomi-token-plan-cn",
+    "xiaomi-token-plan-sgp",
+    "zai",
+    "zai-coding-cn",
+];
+
+/// The built-in providers whose sign-in is an OAuth subscription flow: pi
+/// opens the browser, waits for the callback or device polling, and stores
+/// `{type: "oauth"}` credentials on its own.
+pub const OAUTH_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "openai",
+    "openai-codex",
+    "github-copilot",
+    "kimi-coding",
+    "xai",
+    "meta",
+    "openrouter",
+    "radius",
+];
+
+/// The stored credentials of `auth.json`, as (provider, type) pairs —
+/// `type` is `"api_key"` or `"oauth"` (whatever the file says, defaulting
+/// to `"api_key"`). Sorted by provider for a stable list.
+pub fn auth_credentials(agent_dir: &Path) -> Vec<(String, String)> {
+    let path = agent_dir.join("auth.json");
+    let Ok(value) = read_json(&path) else {
+        return Vec::new();
+    };
+    let Some(map) = value.as_object() else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<(String, String)> = map
+        .iter()
+        .map(|(provider, credential)| {
+            let kind = credential
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("api_key");
+            (provider.clone(), kind.to_string())
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs
+}
+
+/// Store an API key for `provider` in `auth.json` as
+/// `{type: "api_key", key}`. For a built-in provider id this is the whole
+/// setup; pi picks the key up on its next credential read.
+pub fn auth_write_api_key(agent_dir: &Path, provider: &str, key: &str) -> Result<(), String> {
+    let provider = provider.trim();
+    if provider.is_empty() {
+        return Err("empty provider id".to_string());
+    }
+    if key.trim().is_empty() {
+        return Err("empty API key".to_string());
+    }
+    let path = agent_dir.join("auth.json");
+    write_json_atomic(&path, |value| {
+        value[provider] = serde_json::json!({ "type": "api_key", "key": key.trim() });
+    })
+}
+
+/// Register a custom provider end to end: a `providers.<id>` entry in
+/// models.json (baseUrl, api protocol, one model) plus the API key in
+/// auth.json. pi reads models.json at startup, so the new provider's models
+/// appear in the picker after pi restarts; the key itself applies at once.
+pub fn write_custom_provider(
+    agent_dir: &Path,
+    provider: &str,
+    base_url: &str,
+    api: &str,
+    model_id: &str,
+    key: &str,
+) -> Result<(), String> {
+    let provider = provider.trim();
+    let model_id = model_id.trim();
+    if provider.is_empty() {
+        return Err("empty provider id".to_string());
+    }
+    if model_id.is_empty() {
+        return Err("empty model id".to_string());
+    }
+    let models_path = agent_dir.join("models.json");
+    write_json_atomic(&models_path, |value| {
+        let providers = value
+            .as_object_mut()
+            .expect("write_json_atomic keeps objects")
+            .entry("providers")
+            .or_insert_with(|| serde_json::json!({}));
+        let entry = providers
+            .as_object_mut()
+            .expect("providers is a table")
+            .entry(provider.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        let object = entry.as_object_mut().expect("provider entry is a table");
+        object.insert("name".to_string(), serde_json::json!(provider));
+        object.insert("baseUrl".to_string(), serde_json::json!(base_url.trim()));
+        object.insert("api".to_string(), serde_json::json!(api));
+        // An entry the user configured before keeps its model list; a fresh
+        // one starts with the single model this form names.
+        object
+            .entry("models")
+            .or_insert_with(|| serde_json::json!([{ "id": model_id, "name": model_id }]));
+    })?;
+    auth_write_api_key(agent_dir, provider, key)
+}
+
 // ---------------------------------------------------------------------------
 // Resource enable/disable — pi config's semantics
 // ---------------------------------------------------------------------------
@@ -530,6 +680,115 @@ mod tests {
         let value = read_json(&auth).expect("read");
         assert!(value.get("openai").is_some());
         assert!(value.get("deepseek").is_none());
+    }
+
+    #[test]
+    fn auth_helpers_read_types_and_upsert_keys() {
+        assert!(KNOWN_PROVIDER_IDS.contains(&"deepseek"));
+        assert!(!KNOWN_PROVIDER_IDS.contains(&"my-gateway"));
+        assert!(OAUTH_PROVIDERS.contains(&"anthropic"));
+        assert!(!OAUTH_PROVIDERS.contains(&"deepseek"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"deepseek":{"type":"api_key","key":"sk-x"},"anthropic":{"type":"oauth","refresh":"r"}}"#,
+        )
+        .expect("write");
+        let credentials = auth_credentials(dir.path());
+        assert_eq!(
+            credentials,
+            vec![
+                ("anthropic".to_string(), "oauth".to_string()),
+                ("deepseek".to_string(), "api_key".to_string()),
+            ]
+        );
+        // Upsert overwrites the key but keeps the provider's other entries.
+        auth_write_api_key(dir.path(), "deepseek", "sk-new").expect("write");
+        let value = read_json(&dir.path().join("auth.json")).expect("read");
+        assert_eq!(value["deepseek"]["key"], "sk-new");
+        assert_eq!(value["deepseek"]["type"], "api_key");
+        // An empty key is refused rather than written.
+        assert!(auth_write_api_key(dir.path(), "deepseek", "  ").is_err());
+        // A missing auth.json starts fresh.
+        let empty = tempfile::tempdir().expect("tempdir");
+        auth_write_api_key(empty.path(), "openai", "sk-1").expect("write");
+        assert_eq!(
+            auth_credentials(empty.path()),
+            vec![("openai".to_string(), "api_key".to_string())]
+        );
+    }
+
+    #[test]
+    fn write_custom_provider_registers_models_and_auth() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_custom_provider(
+            dir.path(),
+            "my-gateway",
+            "https://gw.example.com/v1",
+            "openai-completions",
+            "gateway-mini",
+            "sk-custom",
+        )
+        .expect("write");
+        let models = read_json(&dir.path().join("models.json")).expect("read");
+        assert_eq!(
+            models["providers"]["my-gateway"]["baseUrl"],
+            "https://gw.example.com/v1"
+        );
+        assert_eq!(
+            models["providers"]["my-gateway"]["api"],
+            "openai-completions"
+        );
+        assert_eq!(
+            models["providers"]["my-gateway"]["models"][0]["id"],
+            "gateway-mini"
+        );
+        let auth = read_json(&dir.path().join("auth.json")).expect("read");
+        assert_eq!(auth["my-gateway"]["key"], "sk-custom");
+
+        // Re-registering keeps the models the user already configured but
+        // still updates the endpoint fields.
+        std::fs::write(
+            dir.path().join("models.json"),
+            r#"{"providers":{"my-gateway":{"baseUrl":"https://old/v1","api":"openai-completions","models":[{"id":"a"},{"id":"b"}]},"other":{}}}"#,
+        )
+        .expect("write");
+        write_custom_provider(
+            dir.path(),
+            "my-gateway",
+            "https://new/v1",
+            "openai-responses",
+            "gateway-mini",
+            "sk-custom-2",
+        )
+        .expect("rewrite");
+        let models = read_json(&dir.path().join("models.json")).expect("read");
+        assert_eq!(
+            models["providers"]["my-gateway"]["baseUrl"],
+            "https://new/v1"
+        );
+        assert_eq!(
+            models["providers"]["my-gateway"]["models"]
+                .as_array()
+                .expect("list")
+                .len(),
+            2
+        );
+        // Unknown siblings survive the rewrite.
+        assert!(models["providers"].get("other").is_some());
+        // A custom provider needs a model id; refuse to write without one.
+        assert!(
+            write_custom_provider(
+                dir.path(),
+                "x2",
+                "https://x",
+                "openai-completions",
+                "  ",
+                "k"
+            )
+            .is_err()
+        );
     }
 
     #[test]

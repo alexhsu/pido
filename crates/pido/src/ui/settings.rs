@@ -30,9 +30,6 @@ use crate::settings::{Settings, ThemePref, apply_theme_pref, save_setting};
 use crate::state::{Conn, level_slug};
 use crate::ui::app::PidoApp;
 
-/// The providers pido probes by default; `auth.json` keys join them.
-const KNOWN_PROVIDERS: &[&str] = &["deepseek", "anthropic", "openai", "openrouter", "google"];
-
 /// Which settings page the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -97,9 +94,11 @@ pub struct SettingsSnapshot {
     pub pi_settings: serde_json::Value,
     /// The project's `.pi/settings.json`, raw; `Null` when absent.
     pub project_settings: serde_json::Value,
-    /// Providers with stored credentials (auth.json keys).
-    pub auth_providers: Vec<String>,
-    /// Providers whose `pi auth check` passed at probe time.
+    /// Providers with stored credentials, as (provider, credential type) —
+    /// `oauth` or `api_key`, read from auth.json.
+    pub auth_credentials: Vec<(String, String)>,
+    /// Providers whose `pi auth check` passed at probe time; env-var-backed
+    /// ones are here too, without an auth.json entry.
     pub ready_providers: Vec<String>,
     pub skills: Vec<SkillSummary>,
     pub extensions: Vec<ExtensionEntry>,
@@ -121,7 +120,10 @@ impl SettingsSnapshot {
             project_cwd: project_cwd.map(Path::to_path_buf),
             pi_settings: pi_rpc::client::pi_agent_settings(),
             project_settings,
-            auth_providers: pi_rpc::client::pi_auth_provider_keys(),
+            auth_credentials: agent_dir
+                .as_deref()
+                .map(config::auth_credentials)
+                .unwrap_or_default(),
             ready_providers,
             skills: pi_rpc::resources::pi_skills(agent_dir.as_deref(), project_cwd),
             extensions: pi_rpc::resources::pi_extensions(agent_dir.as_deref(), project_cwd),
@@ -139,6 +141,13 @@ impl SettingsSnapshot {
             .map(config::project_settings_path)
             .and_then(|path| config::read_json(&path).ok())
             .unwrap_or(serde_json::Value::Null);
+    }
+
+    /// Re-read auth.json after a sign-out or a stored key.
+    pub(crate) fn refresh_auth_files(&mut self) {
+        if let Some(agent_dir) = self.agent_dir.as_deref() {
+            self.auth_credentials = config::auth_credentials(agent_dir);
+        }
     }
 
     pub(crate) fn setting_str(&self, key: &str) -> Option<String> {
@@ -863,74 +872,224 @@ fn models_page(
     page = page.child(defaults_block);
     page = page.child(hint(i18n::t(cx, "settings_restart_hint"), cx));
 
-    // Provider sign-in status with actions: sign-out deletes the stored
-    // credential (pi re-reads auth.json on every use), sign-in runs
-    // `pi auth login` in the built-in terminal.
-    let mut providers: Vec<String> = KNOWN_PROVIDERS
+    // Only what is actually set up: a stored credential, or a provider whose
+    // check passes right now (env-var-backed). Everything else is noise —
+    // the add section below owns signing in.
+    let mut providers: Vec<String> = snapshot
+        .auth_credentials
         .iter()
-        .map(|provider| provider.to_string())
-        .chain(snapshot.auth_providers.iter().cloned())
+        .map(|(provider, _)| provider.clone())
+        .chain(snapshot.ready_providers.iter().cloned())
         .collect();
     providers.sort();
     providers.dedup();
-    let mut providers_block = section(i18n::t(cx, "settings_providers"), cx);
+    let mut providers_block = section(i18n::t(cx, "settings_providers_setup"), cx);
+    if providers.is_empty() {
+        providers_block = providers_block.child(hint(i18n::t(cx, "settings_no_providers"), cx));
+    }
     for provider in providers {
+        let credential = snapshot
+            .auth_credentials
+            .iter()
+            .find(|(name, _)| *name == provider)
+            .map(|(_, kind)| kind.as_str());
         let ready = snapshot
             .ready_providers
             .iter()
             .any(|ready| ready == &provider);
-        let (dot, label) = if ready {
-            (colors.success, i18n::t(cx, "provider_ready"))
+        let dot = if ready {
+            colors.success
         } else {
-            (colors.fg_subtle, i18n::t(cx, "provider_not_ready"))
+            colors.fg_subtle
         };
-        let action = if ready {
-            Button::new(
-                gpui::ElementId::Name(SharedString::from(format!("logout-{provider}"))),
-                i18n::t(cx, "provider_logout"),
-            )
-            .variant(ButtonVariant::Secondary)
-            .on_click({
-                let view = view.clone();
-                let provider = provider.clone();
-                move |_, _, cx| {
-                    view.update(cx, |shell, cx| {
-                        shell.open_logout_confirm(provider.clone(), cx)
-                    });
-                }
-            })
-        } else {
-            Button::new(
-                gpui::ElementId::Name(SharedString::from(format!("login-{provider}"))),
-                i18n::t(cx, "provider_login"),
-            )
-            .variant(ButtonVariant::Secondary)
-            .on_click({
-                let view = view.clone();
-                let provider = provider.clone();
-                move |_, _, cx| {
-                    view.update(cx, |shell, cx| shell.login_provider(provider.clone(), cx));
-                }
-            })
+        let tag = match credential {
+            Some("oauth") => i18n::t(cx, "cred_oauth"),
+            Some(_) => i18n::t(cx, "cred_api_key"),
+            None => i18n::t(cx, "cred_env"),
         };
-        providers_block = providers_block.child(
-            row(SharedString::from(provider.clone()), None, cx).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(8.)).rounded_full().bg(dot))
-                    .child(
+        let mut provider_row = row(SharedString::from(provider.clone()), None, cx).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(8.)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.fg_muted)
+                        .child(tag.to_string()),
+                ),
+        );
+        // Sign-out only makes sense when pido manages the credential; an
+        // env-var-backed provider has nothing stored to delete.
+        if credential.is_some() {
+            provider_row = provider_row.child(
+                Button::new(
+                    gpui::ElementId::Name(SharedString::from(format!("logout-{provider}"))),
+                    i18n::t(cx, "provider_logout"),
+                )
+                .variant(ButtonVariant::Secondary)
+                .on_click({
+                    let view = view.clone();
+                    let provider = provider.clone();
+                    move |_, _, cx| {
+                        view.update(cx, |shell, cx| {
+                            shell.open_logout_confirm(provider.clone(), cx)
+                        });
+                    }
+                }),
+            );
+        }
+        providers_block = providers_block.child(provider_row);
+    }
+    page = page.child(providers_block);
+
+    // Adding a provider: browser sign-in for the subscription flows, a pasted
+    // key for everything else. A custom id (not one of pi's built-ins) also
+    // registers itself — baseUrl + protocol + model — in pi's models.json.
+    let mode_segs = div()
+        .flex()
+        .flex_none()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .p_1()
+        .child(seg(
+            "add-mode-oauth",
+            i18n::t(cx, "settings_add_mode_oauth"),
+            shell.settings_add_oauth,
+            view,
+            cx,
+            |shell, cx| {
+                shell.settings_add_oauth = true;
+                cx.notify();
+            },
+        ))
+        .child(seg(
+            "add-mode-key",
+            i18n::t(cx, "settings_add_mode_apikey"),
+            !shell.settings_add_oauth,
+            view,
+            cx,
+            |shell, cx| {
+                shell.settings_add_oauth = false;
+                cx.notify();
+            },
+        ));
+    let mut add_block = section(i18n::t(cx, "settings_add_provider"), cx).child(mode_segs);
+    if shell.settings_add_oauth {
+        add_block =
+            add_block
+                .child(div().flex().flex_wrap().gap_1().children(
+                    config::OAUTH_PROVIDERS.iter().map(|provider| {
+                        seg(
+                            gpui::ElementId::Name(SharedString::from(format!("oauth-{provider}"))),
+                            SharedString::from(*provider),
+                            false,
+                            view,
+                            cx,
+                            {
+                                let provider = provider.to_string();
+                                move |shell, cx| shell.start_oauth_login(provider.clone(), cx)
+                            },
+                        )
+                    }),
+                ))
+                .child(hint(i18n::t(cx, "settings_oauth_hint"), cx));
+    } else {
+        let provider_id = shell
+            .settings_new_provider_input
+            .as_ref()
+            .map(|field| field.read(cx).text().trim().to_string())
+            .unwrap_or_default();
+        let custom =
+            !provider_id.is_empty() && !config::KNOWN_PROVIDER_IDS.contains(&provider_id.as_str());
+        let mut key_block = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                row(i18n::t(cx, "settings_field_provider"), None, cx)
+                    .child(field_child(shell.settings_new_provider_input.clone(), cx)),
+            )
+            .child(
+                row(i18n::t(cx, "settings_field_key"), None, cx)
+                    .child(password_field_child(shell.settings_key_input.clone())),
+            );
+        if custom {
+            key_block = key_block
+                .child(
+                    row(i18n::t(cx, "settings_field_base_url"), None, cx)
+                        .child(field_child(shell.settings_base_url_input.clone(), cx)),
+                )
+                .child(
+                    row(i18n::t(cx, "settings_field_api"), None, cx).child(
                         div()
-                            .text_xs()
-                            .text_color(colors.fg_muted)
-                            .child(label.to_string()),
-                    )
-                    .child(action),
+                            .flex()
+                            .flex_none()
+                            .flex_wrap()
+                            .gap_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(colors.border)
+                            .p_1()
+                            .children(
+                                [
+                                    "openai-completions",
+                                    "openai-responses",
+                                    "anthropic-messages",
+                                    "google-generative-ai",
+                                ]
+                                .iter()
+                                .map(|api| {
+                                    seg(
+                                        gpui::ElementId::Name(SharedString::from(format!(
+                                            "api-{api}"
+                                        ))),
+                                        SharedString::from(*api),
+                                        shell.settings_api_choice == *api,
+                                        view,
+                                        cx,
+                                        {
+                                            let api = *api;
+                                            move |shell, cx| {
+                                                shell.settings_api_choice = api;
+                                                cx.notify();
+                                            }
+                                        },
+                                    )
+                                }),
+                            ),
+                    ),
+                )
+                .child(
+                    row(i18n::t(cx, "settings_field_model"), None, cx)
+                        .child(field_child(shell.settings_model_id_input.clone(), cx)),
+                )
+                .child(hint(i18n::t(cx, "settings_custom_hint"), cx));
+        }
+        add_block = add_block.child(key_block).child(
+            div().flex().child(
+                Button::new("add-provider-key", i18n::t(cx, "save"))
+                    .variant(ButtonVariant::Secondary)
+                    .on_click({
+                        let view = view.clone();
+                        move |_, _, cx| {
+                            view.update(cx, |shell, cx| shell.add_provider_api_key(cx));
+                        }
+                    }),
             ),
         );
     }
-    page = page.child(providers_block);
+    page = page.child(add_block);
+
+    // A running (or just-finished) OAuth login rides on the page: progress
+    // tail, the sign-in URL as a fallback, and one answer line for the
+    // flows that ask for a pasted code or a method pick.
+    if shell.oauth_login.is_some() {
+        page = page.child(oauth_login_card(shell, view, cx));
+    }
 
     // Reveal buttons for the backing files, plus a sign-in status refresh.
     let agent_dir = snapshot
@@ -985,6 +1144,148 @@ fn field_child(field: Option<Entity<TextInput>>, _cx: &App) -> Div {
         Some(field) => Input::new(&field).size(ControlSize::Sm).into_any_element(),
         None => div().child("-").into_any_element(),
     })
+}
+
+/// Same shape, but rendered as a password field (lock icon, eye toggle) —
+/// API keys never show themselves by accident.
+fn password_field_child(field: Option<Entity<TextInput>>) -> Div {
+    div().w(px(240.)).child(match field {
+        Some(field) => ely_gpui_component::forms::PasswordInput::new(&field)
+            .size(ControlSize::Sm)
+            .into_any_element(),
+        None => div().child("-").into_any_element(),
+    })
+}
+
+/// The OAuth login's card: provider, live tail of pi's output, the sign-in
+/// URL as a fallback if the browser did not open, and one answer line for
+/// the flows that paste a code or pick a method. When the process is gone
+/// the card shows the outcome with close/retry buttons.
+fn oauth_login_card(shell: &PidoApp, view: &Entity<PidoApp>, cx: &App) -> Div {
+    let colors = &cx.theme().colors;
+    let Some(login) = shell.oauth_login.as_ref() else {
+        return div();
+    };
+    let running = login.running();
+    let (status_color, status_text) = match &login.done {
+        None => (colors.info, i18n::t(cx, "oauth_status_running").to_string()),
+        Some(Ok(())) => (colors.success, i18n::t(cx, "oauth_status_done").to_string()),
+        Some(Err(error)) => (
+            colors.danger,
+            format!("{} {error}", i18n::t(cx, "oauth_status_failed")),
+        ),
+    };
+    let tail: Vec<String> = login.lines.iter().rev().take(6).rev().cloned().collect();
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.fg)
+                        .child(
+                            i18n::t_arg(cx, "oauth_login_to", "name", &login.provider).to_string(),
+                        ),
+                )
+                .child(div().text_xs().text_color(status_color).child(status_text)),
+        )
+        .children(tail.iter().map(|line| {
+            div()
+                .text_xs()
+                .font_family("monospace")
+                .text_color(colors.fg_muted)
+                .child(line.clone())
+        }))
+        .children(login.device.clone().map(|(uri, code)| {
+            div()
+                .text_xs()
+                .text_color(colors.info)
+                .child(i18n::t_arg(cx, "oauth_device_hint", "code", &code).to_string())
+                .child(div().text_xs().text_color(colors.fg_subtle).child(uri))
+        }))
+        .children(login.url.clone().map(|url| {
+            div()
+                .text_xs()
+                .text_color(colors.fg_subtle)
+                .font_family("monospace")
+                .child(url)
+        }));
+
+    if running {
+        let mut controls = div().flex().items_center().gap_2();
+        if let Some(field) = shell.settings_oauth_input.clone() {
+            controls = controls
+                .child(
+                    div()
+                        .w(px(280.))
+                        .child(Input::new(&field).size(ControlSize::Sm)),
+                )
+                .child(
+                    Button::new("oauth-send", i18n::t(cx, "oauth_send"))
+                        .variant(ButtonVariant::Secondary)
+                        .on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |shell, cx| shell.send_oauth_login(cx));
+                            }
+                        }),
+                );
+        }
+        controls = controls.child(
+            Button::new("oauth-cancel", i18n::t(cx, "ext_cancel"))
+                .variant(ButtonVariant::Ghost)
+                .on_click({
+                    let view = view.clone();
+                    move |_, _, cx| {
+                        view.update(cx, |shell, cx| shell.cancel_oauth_login(cx));
+                    }
+                }),
+        );
+        card = card.child(controls);
+    } else {
+        let mut controls = div().flex().items_center().gap_2().child(
+            Button::new("oauth-close", i18n::t(cx, "close"))
+                .variant(ButtonVariant::Secondary)
+                .on_click({
+                    let view = view.clone();
+                    move |_, _, cx| {
+                        view.update(cx, |shell, cx| shell.close_oauth_login(cx));
+                    }
+                }),
+        );
+        // A failed flow (not one the user cancelled) keeps the old path
+        // available: the built-in terminal runs the same command visibly.
+        if matches!(login.done.as_ref(), Some(Err(_))) {
+            controls = controls.child(
+                Button::new("oauth-retry-terminal", i18n::t(cx, "oauth_retry_terminal"))
+                    .variant(ButtonVariant::Secondary)
+                    .on_click({
+                        let view = view.clone();
+                        let provider = login.provider.clone();
+                        move |_, _, cx| {
+                            view.update(cx, |shell, cx| {
+                                shell.close_oauth_login(cx);
+                                shell.login_provider(provider.clone(), cx);
+                            });
+                        }
+                    }),
+            );
+        }
+        card = card.child(controls);
+    }
+    card
 }
 
 // ---------------------------------------------------------------------------

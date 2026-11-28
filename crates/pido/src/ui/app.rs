@@ -184,6 +184,21 @@ pub struct PidoApp {
     pub ext_add_scope: pi_rpc::resources::Scope,
     /// The provider sign-out confirmation: which provider it is about.
     pub confirm_logout: Option<String>,
+    /// The add-provider section's mode: OAuth subscription or API key.
+    pub settings_add_oauth: bool,
+    /// API-key add form: the provider id, the key itself, and — for custom
+    /// providers only — the endpoint fields. Entities live while the
+    /// settings window does.
+    pub settings_new_provider_input: Option<gpui::Entity<TextInput>>,
+    pub settings_key_input: Option<gpui::Entity<TextInput>>,
+    pub settings_base_url_input: Option<gpui::Entity<TextInput>>,
+    pub settings_model_id_input: Option<gpui::Entity<TextInput>>,
+    /// The OAuth card's answer line (paste a code, pick a method index).
+    pub settings_oauth_input: Option<gpui::Entity<TextInput>>,
+    /// The wire protocol picked for a custom provider.
+    pub settings_api_choice: &'static str,
+    /// A running (or finished) OAuth login card, if any.
+    pub oauth_login: Option<OauthLogin>,
     /// Keeps the appearance observer alive so `system` tracks the OS theme.
     appearance_sub: Option<gpui::Subscription>,
     /// Which right-panel tab shows, and whether the panel is open at all.
@@ -239,6 +254,34 @@ pub struct PaletteState {
 pub struct TranscriptScroll {
     pub away: bool,
     pub fresh: usize,
+}
+
+/// One OAuth login running inside a headless PTY (`pi auth login`), with the
+/// captured output mirrored for the settings card. pi opens the browser and
+/// writes the credential on its own; the card only shows progress, forwards
+/// the occasional answer line (a pasted authorization code, a method pick),
+/// and can cancel.
+#[derive(Default)]
+pub struct OauthLogin {
+    pub provider: String,
+    /// Output lines, oldest last; the card shows the tail.
+    pub lines: Vec<String>,
+    /// The sign-in URL pi printed, if it has.
+    pub url: Option<String>,
+    /// The verification URI + user code of a device-code flow, if it has.
+    pub device: Option<(String, String)>,
+    /// Set once the login process has exited; the card switches to its
+    /// done/cancelled/failure presentation then.
+    pub done: Option<Result<(), String>>,
+    /// The PTY pump while the process runs; dropped on exit.
+    pump: Option<std::sync::Arc<pi_rpc::login::LoginPump>>,
+}
+
+impl OauthLogin {
+    /// Whether the login process is still out there.
+    pub fn running(&self) -> bool {
+        self.done.is_none() && self.pump.is_some()
+    }
 }
 
 /// The right panel's three tabs.
@@ -300,6 +343,14 @@ impl PidoApp {
             settings_ext_input: None,
             ext_add_scope: pi_rpc::resources::Scope::User,
             confirm_logout: None,
+            settings_add_oauth: true,
+            settings_new_provider_input: None,
+            settings_key_input: None,
+            settings_base_url_input: None,
+            settings_model_id_input: None,
+            settings_oauth_input: None,
+            settings_api_choice: "openai-completions",
+            oauth_login: None,
             appearance_sub: None,
             right_tab: RightTab::Diff,
             right_open,
@@ -2383,6 +2434,11 @@ impl PidoApp {
             input
         }));
         self.settings_ext_input = Some(cx.new(|cx| TextInput::new(window, cx)));
+        self.settings_new_provider_input = Some(cx.new(|cx| TextInput::new(window, cx)));
+        self.settings_key_input = Some(cx.new(|cx| TextInput::new(window, cx).masked()));
+        self.settings_base_url_input = Some(cx.new(|cx| TextInput::new(window, cx)));
+        self.settings_model_id_input = Some(cx.new(|cx| TextInput::new(window, cx)));
+        self.settings_oauth_input = Some(cx.new(|cx| TextInput::new(window, cx)));
         self.confirm_logout = None;
         self.settings_snapshot = Some(snapshot);
         self.settings_open = Some(page);
@@ -2398,6 +2454,11 @@ impl PidoApp {
         self.settings_provider_input = None;
         self.settings_model_input = None;
         self.settings_ext_input = None;
+        self.settings_new_provider_input = None;
+        self.settings_key_input = None;
+        self.settings_base_url_input = None;
+        self.settings_model_id_input = None;
+        self.settings_oauth_input = None;
         self.confirm_logout = None;
         // Hand the keyboard back to the composer.
         self.slot_mut().composer_focused = false;
@@ -2720,7 +2781,195 @@ impl PidoApp {
         match pi_rpc::config::auth_remove_provider(&agent_dir, &provider) {
             Ok(_) => {
                 if let Some(snapshot) = self.settings_snapshot.as_mut() {
-                    snapshot.auth_providers.retain(|name| *name != provider);
+                    snapshot
+                        .auth_credentials
+                        .retain(|(name, _)| *name != provider);
+                }
+                self.refresh_providers(cx);
+            }
+            Err(error) => self.settings_error(error, cx),
+        }
+        cx.notify();
+    }
+
+    /// Start an OAuth sign-in inside a headless PTY: the process sees TTYs
+    /// and completes on its own (pi opens the browser, waits for the
+    /// callback, writes the credential); the settings card mirrors its
+    /// output and forwards answer lines when a flow asks for one.
+    pub fn start_oauth_login(&mut self, provider: String, cx: &mut Context<Self>) {
+        // A previous card may still hold a pump; cancel it and start over.
+        if let Some(existing) = self.oauth_login.take()
+            && let Some(pump) = existing.pump
+        {
+            pump.cancel();
+        }
+        let probe = pi_rpc::client::probe_pi_install(None);
+        let Some(program) = probe.program().map(std::path::Path::to_path_buf) else {
+            self.settings_error("pi is not installed or not runnable".to_string(), cx);
+            return;
+        };
+        match pi_rpc::login::spawn_pi_login(&program, &provider) {
+            Ok(pump) => {
+                let pump = std::sync::Arc::new(pump);
+                self.oauth_login = Some(OauthLogin {
+                    provider: provider.clone(),
+                    pump: Some(std::sync::Arc::clone(&pump)),
+                    ..OauthLogin::default()
+                });
+                // The pump's shared state crosses into the UI through a
+                // ticker, exactly like the update download's progress.
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(250))
+                            .await;
+                        let finished = this
+                            .update(cx, |this, cx| {
+                                let exit = {
+                                    let Some(login) = this.oauth_login.as_mut() else {
+                                        return true;
+                                    };
+                                    let Some(pump) = login.pump.as_ref() else {
+                                        return true;
+                                    };
+                                    let state = pump.snapshot();
+                                    login.lines = state.lines.clone();
+                                    login.url = pi_rpc::login::parse_login_url(&state.lines);
+                                    login.device = pi_rpc::login::parse_device_code(&state.lines);
+                                    state.exit
+                                };
+                                if let Some(exit) = exit.as_ref() {
+                                    let login = this.oauth_login.as_mut().expect("checked above");
+                                    login.done = Some(exit.clone());
+                                    login.pump = None;
+                                    if exit.is_ok() {
+                                        this.refresh_providers(cx);
+                                    }
+                                }
+                                cx.notify();
+                                exit.is_some()
+                            })
+                            .unwrap_or(true);
+                        if finished {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(error) => self.settings_error(error, cx),
+        }
+        cx.notify();
+    }
+
+    /// Forward the card's answer line into the running login and clear the
+    /// field, so the next question (or the success message) shows clean.
+    pub fn send_oauth_login(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .settings_oauth_input
+            .as_ref()
+            .map(|field| field.read(cx).text().trim().to_string())
+            .filter(|text| !text.is_empty())
+        else {
+            return;
+        };
+        if let Some(pump) = self
+            .oauth_login
+            .as_ref()
+            .and_then(|login| login.pump.as_ref())
+            && let Err(error) = pump.send_line(&text)
+        {
+            self.settings_error(error, cx);
+        }
+        if let Some(field) = self.settings_oauth_input.clone() {
+            field.update(cx, |input, cx| input.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    /// Kill the running login; the ticker marks the card cancelled shortly.
+    pub fn cancel_oauth_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(login) = self.oauth_login.as_ref()
+            && let Some(pump) = login.pump.as_ref()
+        {
+            pump.cancel();
+        }
+        cx.notify();
+    }
+
+    /// Dismiss the login card. A still-running process is cancelled first —
+    /// half-signed-in providers help nobody.
+    pub fn close_oauth_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(login) = self.oauth_login.take()
+            && let Some(pump) = login.pump
+        {
+            pump.cancel();
+        }
+        cx.notify();
+    }
+
+    /// Store the API-key add form: a built-in provider id needs only the
+    /// key; anything else is a custom provider and additionally registers
+    /// itself (baseUrl + protocol + model) in pi's models.json.
+    pub fn add_provider_api_key(&mut self, cx: &mut Context<Self>) {
+        let Some(agent_dir) = self
+            .settings_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.agent_dir.clone())
+        else {
+            return;
+        };
+        let read = |field: &Option<gpui::Entity<TextInput>>| {
+            field
+                .as_ref()
+                .map(|field| field.read(cx).text().trim().to_string())
+                .unwrap_or_default()
+        };
+        let provider = read(&self.settings_new_provider_input);
+        let key = read(&self.settings_key_input);
+        if provider.is_empty() || key.is_empty() {
+            let text = crate::i18n::t(cx, "settings_provider_incomplete").to_string();
+            self.slot().state.update(cx, |state, _| {
+                state.push_notice(crate::state::NoticeKind::Warn, text)
+            });
+            return;
+        }
+        let known = pi_rpc::config::KNOWN_PROVIDER_IDS.contains(&provider.as_str());
+        let result = if known {
+            pi_rpc::config::auth_write_api_key(&agent_dir, &provider, &key)
+        } else {
+            let base_url = read(&self.settings_base_url_input);
+            let model_id = read(&self.settings_model_id_input);
+            let ok = base_url.starts_with("http://") || base_url.starts_with("https://");
+            if !ok || model_id.is_empty() {
+                let text = crate::i18n::t(cx, "settings_custom_hint").to_string();
+                self.slot().state.update(cx, |state, _| {
+                    state.push_notice(crate::state::NoticeKind::Warn, text)
+                });
+                return;
+            }
+            pi_rpc::config::write_custom_provider(
+                &agent_dir,
+                &provider,
+                &base_url,
+                self.settings_api_choice,
+                &model_id,
+                &key,
+            )
+        };
+        match result {
+            Ok(()) => {
+                if let Some(snapshot) = self.settings_snapshot.as_mut() {
+                    snapshot.refresh_auth_files();
+                }
+                if let Some(field) = self.settings_key_input.clone() {
+                    field.update(cx, |input, cx| input.set_text("", cx));
+                }
+                if !known {
+                    let text = crate::i18n::t(cx, "settings_provider_restart").to_string();
+                    self.slot().state.update(cx, |state, _| {
+                        state.push_notice(crate::state::NoticeKind::Info, text)
+                    });
                 }
                 self.refresh_providers(cx);
             }
