@@ -812,15 +812,16 @@ fn models_page(
     // The manager fills the pane: left column lists providers with the add
     // button pinned at the bottom, the right pane shows the selection's
     // detail; the add-provider picker floats over both when open.
+    // The add-provider picker renders at the settings window's root layer
+    // (`models_picker_overlay_root`, mounted beside the settings scrim) — an
+    // absolute overlay deep inside this scrollable page does not get a
+    // proper containing block, and its card spills over the page.
     let manager = div()
         .flex()
         .gap_4()
         .min_h_0()
         .child(provider_column(shell, snapshot, &providers, view, cx))
-        .child(provider_detail(shell, snapshot, view, cx))
-        .when(shell.models_picker != ModelsPicker::Closed, |area| {
-            area.child(models_picker_overlay(shell, snapshot, view, cx))
-        });
+        .child(provider_detail(shell, snapshot, view, cx));
 
     // pi's startup defaults, editable in place. pi reads them at startup, so
     // a running session keeps its model until it restarts.
@@ -1223,15 +1224,20 @@ fn oauth_login_area(shell: &PidoApp, view: &Entity<PidoApp>, cx: &App) -> Div {
     })
 }
 
-/// The add-provider picker floating over the manager: a search field over
-/// three sections (custom endpoint / subscription OAuth / API key), or the
-/// form a clicked card opens.
-fn models_picker_overlay(
+/// The add-provider picker as a root-level layer beside the settings
+/// scrim: a search field over three sections (custom endpoint /
+/// subscription OAuth / API key), or the form a clicked card opens.
+/// `None` while the settings window is closed or the picker is shut.
+pub fn models_picker_overlay_root(
     shell: &PidoApp,
-    snapshot: &SettingsSnapshot,
     view: &Entity<PidoApp>,
     cx: &App,
-) -> gpui::Stateful<Div> {
+) -> Option<AnyElement> {
+    shell.settings_open?;
+    if shell.models_picker == ModelsPicker::Closed {
+        return None;
+    }
+    let snapshot = shell.settings_snapshot.as_ref()?;
     let colors = &cx.theme().colors;
     let query = shell
         .models_picker_input
@@ -1246,8 +1252,8 @@ fn models_picker_overlay(
                 .contains(&query)
     };
 
-    let body: Div = match &shell.models_picker {
-        ModelsPicker::Closed => div(),
+    let body: AnyElement = match &shell.models_picker {
+        ModelsPicker::Closed => div().into_any_element(),
         ModelsPicker::List => {
             let counts: std::collections::HashMap<String, usize> = snapshot
                 .agent_dir
@@ -1353,79 +1359,97 @@ fn models_picker_overlay(
                             ))),
                     );
             }
-            list
+            list.into_any_element()
         }
-        ModelsPicker::Key { provider } => picker_key_form(shell, provider, view, cx),
-        ModelsPicker::Custom => picker_custom_form(shell, view, cx),
+        ModelsPicker::Key { provider } => {
+            picker_key_form(shell, provider, view, cx).into_any_element()
+        }
+        ModelsPicker::Custom => picker_custom_form(shell, view, cx).into_any_element(),
     };
 
-    div()
-        .id("models-picker-overlay")
-        .absolute()
-        .inset_0()
-        .bg(rgba(0x00000080))
-        .on_mouse_down(gpui::MouseButton::Left, {
-            let view = view.downgrade();
-            move |_, _, cx| {
-                view.update(cx, |shell, cx| shell.models_picker_back(cx))
-                    .ok();
-            }
-        })
-        .flex()
-        .items_start()
-        .justify_center()
-        .child(
-            div()
-                .id("models-picker-card")
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .mt(px(8.))
-                .w(px(640.))
-                .max_h(px(560.))
-                .flex()
-                .flex_col()
-                .rounded_lg()
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.surface)
-                .shadow_lg()
-                .overflow_hidden()
-                .child(match &shell.models_picker {
-                    ModelsPicker::List => div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .border_b_1()
-                                .border_color(colors.border)
-                                .px_3()
-                                .py_2()
-                                .child(
-                                    shell
-                                        .models_picker_input
-                                        .clone()
-                                        .map(|field| {
-                                            Input::new(&field)
-                                                .size(ControlSize::Sm)
-                                                .into_any_element()
-                                        })
-                                        .unwrap_or_else(|| div().into_any_element()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("models-picker-list")
-                                .overflow_y_scroll()
-                                .p_3()
-                                .child(body),
-                        )
-                        .into_any_element(),
-                    _ => div()
-                        .id("models-picker-form")
-                        .p_4()
-                        .child(body)
-                        .into_any_element(),
-                }),
-        )
+    let is_list = shell.models_picker == ModelsPicker::List;
+    let card = if is_list {
+        div()
+            .id("models-picker-card")
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .mt(px(40.))
+            .w(px(680.))
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .px_3()
+                    .py_2()
+                    .child(
+                        shell
+                            .models_picker_input
+                            .clone()
+                            .map(|field| {
+                                Input::new(&field).size(ControlSize::Sm).into_any_element()
+                            })
+                            .unwrap_or_else(|| div().into_any_element()),
+                    ),
+            )
+            // A definite height: the grid's scroll must have a bound to
+            // scroll against, or the card grows past its clamps and the
+            // page bleeds through.
+            .child(
+                div()
+                    .id("models-picker-list")
+                    .h(px(380.))
+                    .overflow_y_scroll()
+                    .p_3()
+                    .child(body),
+            )
+    } else {
+        div()
+            .id("models-picker-card")
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .mt(px(120.))
+            .w(px(680.))
+            .rounded_lg()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .shadow_lg()
+            .child(div().id("models-picker-form").p_4().child(body))
+    };
+    // The same two-layer shape as the settings scrim itself: the outer
+    // div paints the dim and owns the click-away, an inner absolute layer
+    // centers the card. Flex on the scrim broke its background paint.
+    Some(
+        div()
+            .id("models-picker-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000080))
+            .on_mouse_down(gpui::MouseButton::Left, {
+                let view = view.downgrade();
+                move |_, _, cx| {
+                    view.update(cx, |shell, cx| shell.models_picker_back(cx))
+                        .ok();
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_start()
+                    .justify_center()
+                    .child(card),
+            )
+            .into_any_element(),
+    )
 }
 
 /// A section label inside the picker.

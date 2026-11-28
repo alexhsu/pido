@@ -1437,6 +1437,13 @@ impl Render for PidoApp {
                             })
                     })
                     .children(overlay)
+                    // The provider picker rides above the settings window
+                    // as its own root layer: an absolute card nested inside
+                    // the scrollable settings page had no containing block.
+                    .children({
+                        let view = cx.entity();
+                        settings::models_picker_overlay_root(self, &view, cx)
+                    })
                     // PromptInput gates its Enter/send on text being
                     // non-empty; when only images are staged, send here so an
                     // image-only message is possible.
