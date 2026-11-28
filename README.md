@@ -31,7 +31,7 @@ A native desktop client for the [Pi coding agent](https://github.com/earendil-wo
 - **内置终端** — 右侧栏终端页运行真实 shell(Windows 为 PowerShell,Linux/macOS 为 `$SHELL`,ConPTY/PTY 驱动),可新建、随会话目录启动;切换会话时自动在新目录重生
 - **统计** — token 用量、成本、上下文占用(带占用仪表条,将满时变色),每轮结束后刷新
 - **亮暗主题 + 中英双语** — 一键切换,偏好持久化(含窗口尺寸、最近项目)
-- **系统设置** — 头部齿轮打开设置窗口:通用(外观深色/浅色/跟随系统、语言、pi 的自动压缩与自动重试、队列投递默认值、启动检查更新、思考等级)、模型(pi 启动默认值可直接编辑:默认提供商/模型/思考等级;提供商区只列已设置的(订阅/API key/环境变量),可登出——删除 pi 存的凭据,运行中会话立即生效;添加提供商两种方式:订阅 OAuth(应用内卡片,浏览器自动打开,无需终端,个别流程在卡片里粘贴授权码)或自填 API key——内置 41 家填 id+key 即可,自定义 provider 再填 Base URL/接口类型/模型 ID,自动注册进 models.json)、Skill 与扩展(每个技能可开关、可跳到所在目录;内置扩展可停用,配置的扩展与包可移除,可按用户/项目级添加 npm:/git:/https 源或本地扩展路径)。这些改动直接写入 pi 的配置文件,运行中的会话在重启 pi 后生效、新会话立即生效
+- **系统设置** — 头部齿轮打开设置窗口:通用(外观深色/浅色/跟随系统、语言、pi 的自动压缩与自动重试、队列投递默认值、启动检查更新、思考等级)、模型(管理器式双栏:左侧已设置提供商列表,右侧选中提供商的详情——连接状态、订阅登录/登出;pi 启动默认值可直接编辑:默认提供商/模型/思考等级;「添加 Provider」弹出搜索选择窗,分自定义端点、订阅服务(9 家 OAuth)、API KEY(41 家,带缓存模型数)三区)订阅 OAuth(应用内卡片,浏览器自动打开,无需终端,个别流程在卡片里粘贴授权码)或自填 API key——内置 41 家填 id+key 即可,自定义 provider 再填 Base URL/接口类型/模型 ID,自动注册进 models.json)、Skill 与扩展(每个技能可开关、可跳到所在目录;内置扩展可停用,配置的扩展与包可移除,可按用户/项目级添加 npm:/git:/https 源或本地扩展路径)。这些改动直接写入 pi 的配置文件,运行中的会话在重启 pi 后生效、新会话立即生效
 - **A complete chat loop** — pick a project directory, stream replies, thinking, and tool-call cards live
 - **Steering** — typing while the agent runs steers it, or switches to queueing it as a follow-up; queued messages show as chips over the composer, clear in one click, and click back into the composer one by one for re-editing; Esc or the stop button clears the queue and aborts
 - **Model & thinking switching** — the model pill at the composer's right opens two levels: model and thinking level

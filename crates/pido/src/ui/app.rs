@@ -184,8 +184,6 @@ pub struct PidoApp {
     pub ext_add_scope: pi_rpc::resources::Scope,
     /// The provider sign-out confirmation: which provider it is about.
     pub confirm_logout: Option<String>,
-    /// The add-provider section's mode: OAuth subscription or API key.
-    pub settings_add_oauth: bool,
     /// API-key add form: the provider id, the key itself, and — for custom
     /// providers only — the endpoint fields. Entities live while the
     /// settings window does.
@@ -199,6 +197,14 @@ pub struct PidoApp {
     pub settings_api_choice: &'static str,
     /// A running (or finished) OAuth login card, if any.
     pub oauth_login: Option<OauthLogin>,
+    /// The provider manager's selection: which set-up provider the detail
+    /// pane shows. `None` until the first open seeds it.
+    pub models_selected: Option<String>,
+    /// The add-provider picker's state: closed, the searchable card list,
+    /// or the API-key/custom form for one clicked card.
+    pub models_picker: ModelsPicker,
+    /// The picker's search query field; lives with the settings window.
+    pub models_picker_input: Option<gpui::Entity<TextInput>>,
     /// Keeps the appearance observer alive so `system` tracks the OS theme.
     appearance_sub: Option<gpui::Subscription>,
     /// Which right-panel tab shows, and whether the panel is open at all.
@@ -254,6 +260,22 @@ pub struct PaletteState {
 pub struct TranscriptScroll {
     pub away: bool,
     pub fresh: usize,
+}
+
+/// The add-provider picker (图2): closed by default; `list` shows the
+/// searchable three-section card grid; a clicked API-key or custom card
+/// switches to its form, with the chosen provider remembered.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub enum ModelsPicker {
+    #[default]
+    Closed,
+    List,
+    /// The API-key form for one built-in provider id.
+    Key {
+        provider: String,
+    },
+    /// The custom-provider form (id + endpoint + protocol + model).
+    Custom,
 }
 
 /// One OAuth login running inside a headless PTY (`pi auth login`), with the
@@ -343,7 +365,6 @@ impl PidoApp {
             settings_ext_input: None,
             ext_add_scope: pi_rpc::resources::Scope::User,
             confirm_logout: None,
-            settings_add_oauth: true,
             settings_new_provider_input: None,
             settings_key_input: None,
             settings_base_url_input: None,
@@ -351,6 +372,9 @@ impl PidoApp {
             settings_oauth_input: None,
             settings_api_choice: "openai-completions",
             oauth_login: None,
+            models_selected: None,
+            models_picker: ModelsPicker::Closed,
+            models_picker_input: None,
             appearance_sub: None,
             right_tab: RightTab::Diff,
             right_open,
@@ -1468,6 +1492,12 @@ impl Render for PidoApp {
                             return;
                         }
                         if this.settings_open.is_some() {
+                            // The add-provider picker eats Escape first: a
+                            // form goes back to the list, the list closes.
+                            if this.models_picker != ModelsPicker::Closed {
+                                this.models_picker_back(cx);
+                                return;
+                            }
                             this.close_settings(cx);
                             return;
                         }
@@ -2439,7 +2469,19 @@ impl PidoApp {
         self.settings_base_url_input = Some(cx.new(|cx| TextInput::new(window, cx)));
         self.settings_model_id_input = Some(cx.new(|cx| TextInput::new(window, cx)));
         self.settings_oauth_input = Some(cx.new(|cx| TextInput::new(window, cx)));
+        self.models_picker_input =
+            Some(cx.new(|cx| TextInput::new(window, cx).placeholder_key("models_search_provider")));
         self.confirm_logout = None;
+        // The manager's left column needs a selection; the first set-up
+        // provider leads until the user picks another.
+        if self.models_selected.is_none() {
+            self.models_selected = snapshot
+                .auth_credentials
+                .first()
+                .map(|(provider, _)| provider.clone())
+                .or_else(|| snapshot.ready_providers.first().cloned());
+        }
+        self.models_picker = ModelsPicker::Closed;
         self.settings_snapshot = Some(snapshot);
         self.settings_open = Some(page);
         // Take the keyboard: otherwise the composer behind the scrim keeps it
@@ -2459,6 +2501,8 @@ impl PidoApp {
         self.settings_base_url_input = None;
         self.settings_model_id_input = None;
         self.settings_oauth_input = None;
+        self.models_picker_input = None;
+        self.models_picker = ModelsPicker::Closed;
         self.confirm_logout = None;
         // Hand the keyboard back to the composer.
         self.slot_mut().composer_focused = false;
@@ -2908,16 +2952,123 @@ impl PidoApp {
         cx.notify();
     }
 
+    /// The manager's selection follows a left-column click.
+    pub fn select_provider(&mut self, provider: String, cx: &mut Context<Self>) {
+        if self.models_selected.as_deref() != Some(provider.as_str()) {
+            self.models_selected = Some(provider);
+            cx.notify();
+        }
+    }
+
+    /// Open the add-provider picker on its card list.
+    pub fn open_models_picker(&mut self, cx: &mut Context<Self>) {
+        self.models_picker = ModelsPicker::List;
+        if let Some(field) = self.models_picker_input.clone() {
+            field.update(cx, |input, cx| input.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    /// Back to the card list (or close from there).
+    pub fn models_picker_back(&mut self, cx: &mut Context<Self>) {
+        match self.models_picker {
+            ModelsPicker::List => self.models_picker = ModelsPicker::Closed,
+            _ => self.models_picker = ModelsPicker::List,
+        }
+        cx.notify();
+    }
+
+    /// A clicked card: OAuth providers start the headless login at once and
+    /// the picker closes (the card shows in the detail pane); key and
+    /// custom cards open their forms inside the picker, provider prefilled.
+    pub fn pick_provider(&mut self, provider: String, cx: &mut Context<Self>) {
+        if pi_rpc::config::OAUTH_PROVIDERS.contains(&provider.as_str()) {
+            self.models_picker = ModelsPicker::Closed;
+            self.start_oauth_login(provider, cx);
+        } else {
+            self.models_picker = ModelsPicker::Key { provider };
+            if let Some(field) = self.settings_key_input.clone() {
+                field.update(cx, |input, cx| input.set_text("", cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The 自定义 card opens the endpoint form, id field empty.
+    pub fn pick_custom_provider(&mut self, cx: &mut Context<Self>) {
+        self.models_picker = ModelsPicker::Custom;
+        if let Some(field) = self.settings_new_provider_input.clone() {
+            field.update(cx, |input, cx| input.set_text("", cx));
+        }
+        if let Some(field) = self.settings_key_input.clone() {
+            field.update(cx, |input, cx| input.set_text("", cx));
+        }
+        if let Some(field) = self.settings_base_url_input.clone() {
+            field.update(cx, |input, cx| input.set_text("", cx));
+        }
+        if let Some(field) = self.settings_model_id_input.clone() {
+            field.update(cx, |input, cx| input.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    /// Save the picker's key form: the provider id is fixed by the card
+    /// that opened it (built-in) or typed (custom).
+    pub fn save_picker_form(&mut self, cx: &mut Context<Self>) {
+        match self.models_picker.clone() {
+            ModelsPicker::Key { provider } => {
+                let Some(key) = self
+                    .settings_key_input
+                    .as_ref()
+                    .map(|field| field.read(cx).text().trim().to_string())
+                    .filter(|key| !key.is_empty())
+                else {
+                    return;
+                };
+                let Some(agent_dir) = self
+                    .settings_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.agent_dir.clone())
+                else {
+                    return;
+                };
+                match pi_rpc::config::auth_write_api_key(&agent_dir, &provider, &key) {
+                    Ok(()) => {
+                        if let Some(snapshot) = self.settings_snapshot.as_mut() {
+                            snapshot.refresh_auth_files();
+                        }
+                        if let Some(field) = self.settings_key_input.clone() {
+                            field.update(cx, |input, cx| input.set_text("", cx));
+                        }
+                        if self.models_selected.is_none() {
+                            self.models_selected = Some(provider.clone());
+                        }
+                        self.models_picker = ModelsPicker::Closed;
+                        self.refresh_providers(cx);
+                    }
+                    Err(error) => self.settings_error(error, cx),
+                }
+                cx.notify();
+            }
+            ModelsPicker::Custom => {
+                if self.add_provider_api_key(cx) {
+                    self.models_picker = ModelsPicker::Closed;
+                }
+            }
+            ModelsPicker::List | ModelsPicker::Closed => {}
+        }
+    }
+
     /// Store the API-key add form: a built-in provider id needs only the
     /// key; anything else is a custom provider and additionally registers
     /// itself (baseUrl + protocol + model) in pi's models.json.
-    pub fn add_provider_api_key(&mut self, cx: &mut Context<Self>) {
+    pub fn add_provider_api_key(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(agent_dir) = self
             .settings_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.agent_dir.clone())
         else {
-            return;
+            return false;
         };
         let read = |field: &Option<gpui::Entity<TextInput>>| {
             field
@@ -2932,7 +3083,8 @@ impl PidoApp {
             self.slot().state.update(cx, |state, _| {
                 state.push_notice(crate::state::NoticeKind::Warn, text)
             });
-            return;
+            cx.notify();
+            return false;
         }
         let known = pi_rpc::config::KNOWN_PROVIDER_IDS.contains(&provider.as_str());
         let result = if known {
@@ -2946,7 +3098,8 @@ impl PidoApp {
                 self.slot().state.update(cx, |state, _| {
                     state.push_notice(crate::state::NoticeKind::Warn, text)
                 });
-                return;
+                cx.notify();
+                return false;
             }
             pi_rpc::config::write_custom_provider(
                 &agent_dir,
@@ -2972,10 +3125,15 @@ impl PidoApp {
                     });
                 }
                 self.refresh_providers(cx);
+                cx.notify();
+                true
             }
-            Err(error) => self.settings_error(error, cx),
+            Err(error) => {
+                self.settings_error(error, cx);
+                cx.notify();
+                false
+            }
         }
-        cx.notify();
     }
 
     /// Sign in: run `pi auth login <provider>` in the built-in terminal and
@@ -3039,6 +3197,38 @@ impl PidoApp {
             })
             .into_any_element(),
         )
+    }
+
+    /// Store a key for one provider straight from its detail pane.
+    pub fn save_provider_key(&mut self, provider: String, cx: &mut Context<Self>) {
+        let Some(key) = self
+            .settings_key_input
+            .as_ref()
+            .map(|field| field.read(cx).text().trim().to_string())
+            .filter(|key| !key.is_empty())
+        else {
+            return;
+        };
+        let Some(agent_dir) = self
+            .settings_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.agent_dir.clone())
+        else {
+            return;
+        };
+        match pi_rpc::config::auth_write_api_key(&agent_dir, &provider, &key) {
+            Ok(()) => {
+                if let Some(snapshot) = self.settings_snapshot.as_mut() {
+                    snapshot.refresh_auth_files();
+                }
+                if let Some(field) = self.settings_key_input.clone() {
+                    field.update(cx, |input, cx| input.set_text("", cx));
+                }
+                self.refresh_providers(cx);
+            }
+            Err(error) => self.settings_error(error, cx),
+        }
+        cx.notify();
     }
 
     /// Where a scope's resource toggle writes: the settings file plus the

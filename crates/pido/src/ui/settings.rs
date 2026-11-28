@@ -28,7 +28,7 @@ use pi_rpc::resources::{
 use crate::i18n;
 use crate::settings::{Settings, ThemePref, apply_theme_pref, save_setting};
 use crate::state::{Conn, level_slug};
-use crate::ui::app::PidoApp;
+use crate::ui::app::{ModelsPicker, PidoApp};
 
 /// Which settings page the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -798,22 +798,29 @@ fn models_page(
     cx: &App,
 ) -> Div {
     let colors = &cx.theme().colors;
-    let current = shell
-        .slot()
-        .state
-        .read(cx)
-        .current_model
-        .as_ref()
-        .map(|model| model.name.clone());
-    let mut page = div().flex().flex_col().gap_4();
+    // Only what is actually set up: a stored credential, or a provider whose
+    // check passes right now (env-var-backed).
+    let mut providers: Vec<String> = snapshot
+        .auth_credentials
+        .iter()
+        .map(|(provider, _)| provider.clone())
+        .chain(snapshot.ready_providers.iter().cloned())
+        .collect();
+    providers.sort();
+    providers.dedup();
 
-    page = page.child(
-        section(i18n::t(cx, "settings_models_current"), cx).child(row(
-            current.unwrap_or_else(|| i18n::t(cx, "settings_not_connected").to_string()),
-            None,
-            cx,
-        )),
-    );
+    // The manager fills the pane: left column lists providers with the add
+    // button pinned at the bottom, the right pane shows the selection's
+    // detail; the add-provider picker floats over both when open.
+    let manager = div()
+        .flex()
+        .gap_4()
+        .min_h_0()
+        .child(provider_column(shell, snapshot, &providers, view, cx))
+        .child(provider_detail(shell, snapshot, view, cx))
+        .when(shell.models_picker != ModelsPicker::Closed, |area| {
+            area.child(models_picker_overlay(shell, snapshot, view, cx))
+        });
 
     // pi's startup defaults, editable in place. pi reads them at startup, so
     // a running session keeps its model until it restarts.
@@ -869,227 +876,6 @@ fn models_page(
                 }),
             ),
         );
-    page = page.child(defaults_block);
-    page = page.child(hint(i18n::t(cx, "settings_restart_hint"), cx));
-
-    // Only what is actually set up: a stored credential, or a provider whose
-    // check passes right now (env-var-backed). Everything else is noise —
-    // the add section below owns signing in.
-    let mut providers: Vec<String> = snapshot
-        .auth_credentials
-        .iter()
-        .map(|(provider, _)| provider.clone())
-        .chain(snapshot.ready_providers.iter().cloned())
-        .collect();
-    providers.sort();
-    providers.dedup();
-    let mut providers_block = section(i18n::t(cx, "settings_providers_setup"), cx);
-    if providers.is_empty() {
-        providers_block = providers_block.child(hint(i18n::t(cx, "settings_no_providers"), cx));
-    }
-    for provider in providers {
-        let credential = snapshot
-            .auth_credentials
-            .iter()
-            .find(|(name, _)| *name == provider)
-            .map(|(_, kind)| kind.as_str());
-        let ready = snapshot
-            .ready_providers
-            .iter()
-            .any(|ready| ready == &provider);
-        let dot = if ready {
-            colors.success
-        } else {
-            colors.fg_subtle
-        };
-        let tag = match credential {
-            Some("oauth") => i18n::t(cx, "cred_oauth"),
-            Some(_) => i18n::t(cx, "cred_api_key"),
-            None => i18n::t(cx, "cred_env"),
-        };
-        let mut provider_row = row(SharedString::from(provider.clone()), None, cx).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().size(px(8.)).rounded_full().bg(dot))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.fg_muted)
-                        .child(tag.to_string()),
-                ),
-        );
-        // Sign-out only makes sense when pido manages the credential; an
-        // env-var-backed provider has nothing stored to delete.
-        if credential.is_some() {
-            provider_row = provider_row.child(
-                Button::new(
-                    gpui::ElementId::Name(SharedString::from(format!("logout-{provider}"))),
-                    i18n::t(cx, "provider_logout"),
-                )
-                .variant(ButtonVariant::Secondary)
-                .on_click({
-                    let view = view.clone();
-                    let provider = provider.clone();
-                    move |_, _, cx| {
-                        view.update(cx, |shell, cx| {
-                            shell.open_logout_confirm(provider.clone(), cx)
-                        });
-                    }
-                }),
-            );
-        }
-        providers_block = providers_block.child(provider_row);
-    }
-    page = page.child(providers_block);
-
-    // Adding a provider: browser sign-in for the subscription flows, a pasted
-    // key for everything else. A custom id (not one of pi's built-ins) also
-    // registers itself — baseUrl + protocol + model — in pi's models.json.
-    let mode_segs = div()
-        .flex()
-        .flex_none()
-        .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_color(colors.border)
-        .p_1()
-        .child(seg(
-            "add-mode-oauth",
-            i18n::t(cx, "settings_add_mode_oauth"),
-            shell.settings_add_oauth,
-            view,
-            cx,
-            |shell, cx| {
-                shell.settings_add_oauth = true;
-                cx.notify();
-            },
-        ))
-        .child(seg(
-            "add-mode-key",
-            i18n::t(cx, "settings_add_mode_apikey"),
-            !shell.settings_add_oauth,
-            view,
-            cx,
-            |shell, cx| {
-                shell.settings_add_oauth = false;
-                cx.notify();
-            },
-        ));
-    let mut add_block = section(i18n::t(cx, "settings_add_provider"), cx).child(mode_segs);
-    if shell.settings_add_oauth {
-        add_block =
-            add_block
-                .child(div().flex().flex_wrap().gap_1().children(
-                    config::OAUTH_PROVIDERS.iter().map(|provider| {
-                        seg(
-                            gpui::ElementId::Name(SharedString::from(format!("oauth-{provider}"))),
-                            SharedString::from(*provider),
-                            false,
-                            view,
-                            cx,
-                            {
-                                let provider = provider.to_string();
-                                move |shell, cx| shell.start_oauth_login(provider.clone(), cx)
-                            },
-                        )
-                    }),
-                ))
-                .child(hint(i18n::t(cx, "settings_oauth_hint"), cx));
-    } else {
-        let provider_id = shell
-            .settings_new_provider_input
-            .as_ref()
-            .map(|field| field.read(cx).text().trim().to_string())
-            .unwrap_or_default();
-        let custom =
-            !provider_id.is_empty() && !config::KNOWN_PROVIDER_IDS.contains(&provider_id.as_str());
-        let mut key_block = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                row(i18n::t(cx, "settings_field_provider"), None, cx)
-                    .child(field_child(shell.settings_new_provider_input.clone(), cx)),
-            )
-            .child(
-                row(i18n::t(cx, "settings_field_key"), None, cx)
-                    .child(password_field_child(shell.settings_key_input.clone())),
-            );
-        if custom {
-            key_block = key_block
-                .child(
-                    row(i18n::t(cx, "settings_field_base_url"), None, cx)
-                        .child(field_child(shell.settings_base_url_input.clone(), cx)),
-                )
-                .child(
-                    row(i18n::t(cx, "settings_field_api"), None, cx).child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .flex_wrap()
-                            .gap_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(colors.border)
-                            .p_1()
-                            .children(
-                                [
-                                    "openai-completions",
-                                    "openai-responses",
-                                    "anthropic-messages",
-                                    "google-generative-ai",
-                                ]
-                                .iter()
-                                .map(|api| {
-                                    seg(
-                                        gpui::ElementId::Name(SharedString::from(format!(
-                                            "api-{api}"
-                                        ))),
-                                        SharedString::from(*api),
-                                        shell.settings_api_choice == *api,
-                                        view,
-                                        cx,
-                                        {
-                                            let api = *api;
-                                            move |shell, cx| {
-                                                shell.settings_api_choice = api;
-                                                cx.notify();
-                                            }
-                                        },
-                                    )
-                                }),
-                            ),
-                    ),
-                )
-                .child(
-                    row(i18n::t(cx, "settings_field_model"), None, cx)
-                        .child(field_child(shell.settings_model_id_input.clone(), cx)),
-                )
-                .child(hint(i18n::t(cx, "settings_custom_hint"), cx));
-        }
-        add_block = add_block.child(key_block).child(
-            div().flex().child(
-                Button::new("add-provider-key", i18n::t(cx, "save"))
-                    .variant(ButtonVariant::Secondary)
-                    .on_click({
-                        let view = view.clone();
-                        move |_, _, cx| {
-                            view.update(cx, |shell, cx| shell.add_provider_api_key(cx));
-                        }
-                    }),
-            ),
-        );
-    }
-    page = page.child(add_block);
-
-    // A running (or just-finished) OAuth login rides on the page: progress
-    // tail, the sign-in URL as a fallback, and one answer line for the
-    // flows that ask for a pasted code or a method pick.
-    if shell.oauth_login.is_some() {
-        page = page.child(oauth_login_card(shell, view, cx));
-    }
 
     // Reveal buttons for the backing files, plus a sign-in status refresh.
     let agent_dir = snapshot
@@ -1108,32 +894,751 @@ fn models_page(
     } else {
         agent_dir.clone()
     };
-    page = page.child(
+    let buttons = div()
+        .flex()
+        .gap_2()
+        .child(
+            Button::new("open-auth", i18n::t(cx, "open_auth_config"))
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, _| crate::state::reveal_in_folder(&auth_reveal)),
+        )
+        .child(
+            Button::new("open-models", i18n::t(cx, "open_models_config"))
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, _| crate::state::reveal_in_folder(&models_reveal)),
+        )
+        .child(
+            Button::new("provider-refresh", i18n::t(cx, "provider_refresh"))
+                .variant(ButtonVariant::Secondary)
+                .on_click({
+                    let view = view.clone();
+                    move |_, _, cx| {
+                        view.update(cx, |shell, cx| shell.refresh_providers(cx));
+                    }
+                }),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(manager)
+        .child(oauth_login_area(shell, view, cx))
+        .child(defaults_block)
+        .child(buttons)
+}
+
+/// The letter tile standing in for a provider logo.
+fn provider_tile(label: String, cx: &App) -> Div {
+    let colors = &cx.theme().colors;
+    div()
+        .flex_none()
+        .size(px(24.))
+        .rounded(px(6.))
+        .bg(colors.info_subtle)
+        .text_color(colors.info)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .items_center()
+        .justify_center()
+        .child(label)
+}
+
+/// The manager's left column: the set-up providers, the add button pinned
+/// at the bottom.
+fn provider_column(
+    shell: &PidoApp,
+    snapshot: &SettingsSnapshot,
+    providers: &[String],
+    view: &Entity<PidoApp>,
+    cx: &App,
+) -> Div {
+    let colors = &cx.theme().colors;
+    let mut column = div()
+        .flex_none()
+        .w(px(190.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .id("provider-list")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .overflow_y_scroll(),
+        );
+    column = column.children(providers.iter().map(|provider| {
+        let selected = shell.models_selected.as_deref() == Some(provider.as_str());
+        let ready = snapshot
+            .ready_providers
+            .iter()
+            .any(|ready| ready == provider);
+        let name = config::provider_display_name(provider);
         div()
+            .id(gpui::ElementId::Name(SharedString::from(format!(
+                "prov-{provider}"
+            ))))
             .flex()
+            .items_center()
             .gap_2()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |row| row.bg(colors.selection))
+            .when(!selected, |row| row.hover(|row| row.bg(colors.hover)))
+            .child(provider_tile(
+                name.chars().next().map(String::from).unwrap_or_default(),
+                cx,
+            ))
             .child(
-                Button::new("open-auth", i18n::t(cx, "open_auth_config"))
-                    .variant(ButtonVariant::Secondary)
-                    .on_click(move |_, _, _| crate::state::reveal_in_folder(&auth_reveal)),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(if selected { colors.fg } else { colors.fg_muted })
+                    .child(name.into_owned()),
             )
+            .child(div().size(px(6.)).rounded_full().bg(if ready {
+                colors.success
+            } else {
+                colors.fg_subtle
+            }))
+            .on_click({
+                let view = view.clone();
+                let provider = provider.clone();
+                move |_, _, cx| {
+                    view.update(cx, |shell, cx| shell.select_provider(provider.clone(), cx));
+                }
+            })
+    }));
+    column = column.child(
+        div()
+            .flex_none()
+            .border_t_1()
+            .border_color(colors.border)
+            .pt_2()
             .child(
-                Button::new("open-models", i18n::t(cx, "open_models_config"))
-                    .variant(ButtonVariant::Secondary)
-                    .on_click(move |_, _, _| crate::state::reveal_in_folder(&models_reveal)),
-            )
-            .child(
-                Button::new("provider-refresh", i18n::t(cx, "provider_refresh"))
-                    .variant(ButtonVariant::Secondary)
+                Button::new("open-provider-picker", i18n::t(cx, "models_add_provider"))
+                    .variant(ButtonVariant::Ghost)
                     .on_click({
                         let view = view.clone();
                         move |_, _, cx| {
-                            view.update(cx, |shell, cx| shell.refresh_providers(cx));
+                            view.update(cx, |shell, cx| shell.open_models_picker(cx));
                         }
                     }),
             ),
     );
-    page
+    column
+}
+
+/// The right pane: the selected provider's detail. The add flow renders
+/// over the whole manager (see the overlay in `models_page`), so this pane
+/// stays the detail.
+fn provider_detail(
+    shell: &PidoApp,
+    snapshot: &SettingsSnapshot,
+    view: &Entity<PidoApp>,
+    cx: &App,
+) -> Div {
+    let colors = &cx.theme().colors;
+    let Some(provider) = shell.models_selected.clone() else {
+        return div()
+            .flex_1()
+            .min_w_0()
+            .child(hint(i18n::t(cx, "settings_no_providers"), cx));
+    };
+    let credential = snapshot
+        .auth_credentials
+        .iter()
+        .find(|(name, _)| *name == provider)
+        .map(|(_, kind)| kind.as_str());
+    let ready = snapshot
+        .ready_providers
+        .iter()
+        .any(|ready| ready == &provider);
+    let is_oauth = config::OAUTH_PROVIDERS.contains(&provider.as_str());
+    let display = config::provider_display_name(&provider);
+
+    let (dot, status) = if ready {
+        (colors.success, i18n::t(cx, "provider_connected"))
+    } else {
+        (colors.fg_subtle, i18n::t(cx, "provider_disconnected"))
+    };
+    let kind = match credential {
+        Some("oauth") => i18n::t(cx, "cred_oauth"),
+        Some(_) => i18n::t(cx, "cred_api_key"),
+        None => i18n::t(cx, "cred_env"),
+    };
+
+    let mut pane = div().flex_1().min_w_0().flex().flex_col().gap_3().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(provider_tile(
+                display.chars().next().map(String::from).unwrap_or_default(),
+                cx,
+            ))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.fg)
+                    .child(display.into_owned()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(colors.info_subtle)
+                    .text_color(colors.info)
+                    .text_xs()
+                    .child(kind.to_string()),
+            )
+            .child(div().flex_1())
+            .child(div().size(px(8.)).rounded_full().bg(dot))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.fg_muted)
+                    .child(status.to_string()),
+            ),
+    );
+
+    // Description line, matching pi's own provider-page wording.
+    pane = pane.child(
+        div()
+            .text_sm()
+            .text_color(colors.fg_muted)
+            .child(if is_oauth {
+                i18n::t(cx, "oauth_desc_sub").to_string()
+            } else {
+                i18n::t(cx, "api_key_desc_sub").to_string()
+            }),
+    );
+
+    // Actions: sign-in for the subscription flows, sign-out where pido
+    // manages the credential, a key field for unconnected key providers.
+    let mut actions = div().flex().items_center().gap_2();
+    if credential.is_some() {
+        actions = actions.child(
+            Button::new(
+                gpui::ElementId::Name(SharedString::from(format!("logout-{provider}"))),
+                i18n::t(cx, "provider_logout"),
+            )
+            .variant(ButtonVariant::Secondary)
+            .on_click({
+                let view = view.clone();
+                let provider = provider.clone();
+                move |_, _, cx| {
+                    view.update(cx, |shell, cx| {
+                        shell.open_logout_confirm(provider.clone(), cx)
+                    });
+                }
+            }),
+        );
+    }
+    if is_oauth {
+        actions = actions.child(
+            Button::new(
+                gpui::ElementId::Name(SharedString::from(format!("login-{provider}"))),
+                i18n::t(cx, "provider_login"),
+            )
+            .variant(ButtonVariant::Secondary)
+            .on_click({
+                let view = view.clone();
+                let provider = provider.clone();
+                move |_, _, cx| {
+                    view.update(cx, |shell, cx| {
+                        shell.start_oauth_login(provider.clone(), cx)
+                    });
+                }
+            }),
+        );
+    }
+    if credential.is_none() && !is_oauth {
+        // Not configured: a key field right here connects it (env vars may
+        // already be doing the job — the status dot says so).
+        pane = pane.child(
+            row(i18n::t(cx, "settings_field_key"), None, cx)
+                .child(password_field_child(shell.settings_key_input.clone())),
+        );
+        actions = actions.child(
+            Button::new(
+                gpui::ElementId::Name(SharedString::from(format!("save-key-{provider}"))),
+                i18n::t(cx, "save"),
+            )
+            .variant(ButtonVariant::Secondary)
+            .on_click({
+                let view = view.clone();
+                let provider = provider.clone();
+                move |_, _, cx| {
+                    view.update(cx, |shell, cx| {
+                        shell.save_provider_key(provider.clone(), cx)
+                    });
+                }
+            }),
+        );
+    }
+    pane = pane.child(actions);
+
+    // An env-var-backed provider without a stored credential: say where the
+    // credential lives so sign-out's absence reads as intended.
+    if credential.is_none() {
+        pane = pane.child(hint(i18n::t(cx, "cred_env_hint"), cx));
+    }
+    pane
+}
+
+/// The login card mounts under the manager while a flow runs (or has just
+/// finished); nothing renders otherwise.
+fn oauth_login_area(shell: &PidoApp, view: &Entity<PidoApp>, cx: &App) -> Div {
+    div().when(shell.oauth_login.is_some(), |area| {
+        area.child(oauth_login_card(shell, view, cx))
+    })
+}
+
+/// The add-provider picker floating over the manager: a search field over
+/// three sections (custom endpoint / subscription OAuth / API key), or the
+/// form a clicked card opens.
+fn models_picker_overlay(
+    shell: &PidoApp,
+    snapshot: &SettingsSnapshot,
+    view: &Entity<PidoApp>,
+    cx: &App,
+) -> gpui::Stateful<Div> {
+    let colors = &cx.theme().colors;
+    let query = shell
+        .models_picker_input
+        .as_ref()
+        .map(|field| field.read(cx).text().trim().to_lowercase())
+        .unwrap_or_default();
+    let matches = |id: &str| {
+        query.is_empty()
+            || id.to_lowercase().contains(&query)
+            || config::provider_display_name(id)
+                .to_lowercase()
+                .contains(&query)
+    };
+
+    let body: Div = match &shell.models_picker {
+        ModelsPicker::Closed => div(),
+        ModelsPicker::List => {
+            let counts: std::collections::HashMap<String, usize> = snapshot
+                .agent_dir
+                .as_deref()
+                .map(config::model_counts)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let custom_matches =
+                query.is_empty() || "openai anthropic compatible custom".contains(&query);
+            let mut list = div().flex().flex_col().gap_3();
+            if custom_matches {
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(picker_section_title(
+                            i18n::t(cx, "picker_section_custom"),
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("picker-card-custom")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(colors.border)
+                                .cursor_pointer()
+                                .hover(|card| card.bg(colors.hover))
+                                .child(
+                                    div().flex().flex_col().child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(colors.fg)
+                                            .child(i18n::t(cx, "picker_custom_card")),
+                                    ),
+                                )
+                                .child(div().text_lg().text_color(colors.fg_subtle).child("+"))
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, _, cx| {
+                                        view.update(cx, |shell, cx| shell.pick_custom_provider(cx));
+                                    }
+                                }),
+                        ),
+                );
+            }
+            let oauth: Vec<&str> = config::OAUTH_PROVIDERS
+                .iter()
+                .copied()
+                .filter(|id| matches(id))
+                .collect();
+            if !oauth.is_empty() {
+                list =
+                    list.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(picker_section_title(
+                                i18n::t(cx, "picker_section_oauth"),
+                                cx,
+                            ))
+                            .child(
+                                div().grid().grid_cols(3).gap_2().children(
+                                    oauth.iter().map(|id| picker_card(id, None, view, cx)),
+                                ),
+                            ),
+                    );
+            }
+            let mut keys: Vec<&str> = config::KNOWN_PROVIDER_IDS
+                .iter()
+                .copied()
+                .filter(|id| matches(id))
+                .collect();
+            keys.sort_by_key(|id| config::provider_display_name(id).to_string());
+            if !keys.is_empty() {
+                list =
+                    list.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(picker_section_title(i18n::t(cx, "picker_section_key"), cx))
+                            .child(div().grid().grid_cols(3).gap_2().children(keys.iter().map(
+                                |id| {
+                                    let count = counts.get(*id).map(|count| {
+                                        i18n::t_arg(
+                                            cx,
+                                            "picker_models_count",
+                                            "n",
+                                            &count.to_string(),
+                                        )
+                                        .to_string()
+                                    });
+                                    picker_card(id, count, view, cx)
+                                },
+                            ))),
+                    );
+            }
+            list
+        }
+        ModelsPicker::Key { provider } => picker_key_form(shell, provider, view, cx),
+        ModelsPicker::Custom => picker_custom_form(shell, view, cx),
+    };
+
+    div()
+        .id("models-picker-overlay")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000080))
+        .on_mouse_down(gpui::MouseButton::Left, {
+            let view = view.downgrade();
+            move |_, _, cx| {
+                view.update(cx, |shell, cx| shell.models_picker_back(cx))
+                    .ok();
+            }
+        })
+        .flex()
+        .items_start()
+        .justify_center()
+        .child(
+            div()
+                .id("models-picker-card")
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .mt(px(8.))
+                .w(px(640.))
+                .max_h(px(560.))
+                .flex()
+                .flex_col()
+                .rounded_lg()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.surface)
+                .shadow_lg()
+                .overflow_hidden()
+                .child(match &shell.models_picker {
+                    ModelsPicker::List => div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .border_b_1()
+                                .border_color(colors.border)
+                                .px_3()
+                                .py_2()
+                                .child(
+                                    shell
+                                        .models_picker_input
+                                        .clone()
+                                        .map(|field| {
+                                            Input::new(&field)
+                                                .size(ControlSize::Sm)
+                                                .into_any_element()
+                                        })
+                                        .unwrap_or_else(|| div().into_any_element()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("models-picker-list")
+                                .overflow_y_scroll()
+                                .p_3()
+                                .child(body),
+                        )
+                        .into_any_element(),
+                    _ => div()
+                        .id("models-picker-form")
+                        .p_4()
+                        .child(body)
+                        .into_any_element(),
+                }),
+        )
+}
+
+/// A section label inside the picker.
+fn picker_section_title(title: SharedString, cx: &App) -> Div {
+    let colors = &cx.theme().colors;
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.fg_subtle)
+        .child(title.to_string())
+}
+
+/// One provider card in the picker grid: tile, display name, optional
+/// count line.
+fn picker_card(
+    id: &str,
+    meta: Option<String>,
+    view: &Entity<PidoApp>,
+    cx: &App,
+) -> gpui::Stateful<Div> {
+    let colors = &cx.theme().colors;
+    let display = config::provider_display_name(id);
+    div()
+        .id(gpui::ElementId::Name(SharedString::from(format!(
+            "picker-{id}"
+        ))))
+        .flex()
+        .items_center()
+        .justify_between()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .cursor_pointer()
+        .hover(|card| card.bg(colors.hover))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(provider_tile(
+                    display.chars().next().map(String::from).unwrap_or_default(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(colors.fg)
+                                .truncate()
+                                .child(display.into_owned()),
+                        )
+                        .children(
+                            meta.map(|meta| {
+                                div().text_xs().text_color(colors.fg_subtle).child(meta)
+                            }),
+                        ),
+                ),
+        )
+        .on_click({
+            let view = view.clone();
+            let id = id.to_string();
+            move |_, _, cx| {
+                view.update(cx, |shell, cx| shell.pick_provider(id.clone(), cx));
+            }
+        })
+}
+
+/// The API-key form a clicked key card opens, provider fixed.
+fn picker_key_form(shell: &PidoApp, provider: &str, view: &Entity<PidoApp>, cx: &App) -> Div {
+    let colors = &cx.theme().colors;
+    let display = config::provider_display_name(provider);
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(provider_tile(
+                    display.chars().next().map(String::from).unwrap_or_default(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.fg)
+                        .child(display.into_owned()),
+                ),
+        )
+        .child(
+            row(i18n::t(cx, "settings_field_key"), None, cx)
+                .child(password_field_child(shell.settings_key_input.clone())),
+        )
+        .child(hint(i18n::t(cx, "settings_field_key_hint"), cx))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("picker-back", i18n::t(cx, "picker_back"))
+                        .variant(ButtonVariant::Ghost)
+                        .on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |shell, cx| shell.models_picker_back(cx));
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("picker-key-save", i18n::t(cx, "save"))
+                        .variant(ButtonVariant::Secondary)
+                        .on_click({
+                            let view = view.clone();
+                            let provider = provider.to_string();
+                            move |_, _, cx| {
+                                view.update(cx, |shell, cx| {
+                                    shell.save_provider_key(provider.clone(), cx);
+                                    shell.models_picker = ModelsPicker::Closed;
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                ),
+        )
+}
+
+/// The custom-provider form: id, endpoint, protocol, model, key.
+fn picker_custom_form(shell: &PidoApp, view: &Entity<PidoApp>, cx: &App) -> Div {
+    let colors = &cx.theme().colors;
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.fg)
+                .child(i18n::t(cx, "picker_custom_card").to_string()),
+        )
+        .child(
+            row(i18n::t(cx, "settings_field_provider"), None, cx)
+                .child(field_child(shell.settings_new_provider_input.clone(), cx)),
+        )
+        .child(
+            row(i18n::t(cx, "settings_field_base_url"), None, cx)
+                .child(field_child(shell.settings_base_url_input.clone(), cx)),
+        )
+        .child(
+            row(i18n::t(cx, "settings_field_api"), None, cx).child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .p_1()
+                    .children(
+                        [
+                            "openai-completions",
+                            "openai-responses",
+                            "anthropic-messages",
+                            "google-generative-ai",
+                        ]
+                        .iter()
+                        .map(|api| {
+                            seg(
+                                gpui::ElementId::Name(SharedString::from(format!("pickapi-{api}"))),
+                                SharedString::from(*api),
+                                false,
+                                view,
+                                cx,
+                                {
+                                    let api = *api;
+                                    move |shell, cx| {
+                                        shell.settings_api_choice = api;
+                                        cx.notify();
+                                    }
+                                },
+                            )
+                        }),
+                    ),
+            ),
+        )
+        .child(
+            row(i18n::t(cx, "settings_field_model"), None, cx)
+                .child(field_child(shell.settings_model_id_input.clone(), cx)),
+        )
+        .child(
+            row(i18n::t(cx, "settings_field_key"), None, cx)
+                .child(password_field_child(shell.settings_key_input.clone())),
+        )
+        .child(hint(i18n::t(cx, "settings_custom_hint"), cx))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("picker-custom-back", i18n::t(cx, "picker_back"))
+                        .variant(ButtonVariant::Ghost)
+                        .on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |shell, cx| shell.models_picker_back(cx));
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("picker-custom-save", i18n::t(cx, "save"))
+                        .variant(ButtonVariant::Secondary)
+                        .on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |shell, cx| shell.save_picker_form(cx));
+                            }
+                        }),
+                ),
+        )
 }
 
 /// A compact text field for inline edit rows. The entity lives on the shell
