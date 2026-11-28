@@ -1660,10 +1660,11 @@ fn picker_key_form(shell: &PidoApp, provider: &str, view: &Entity<PidoApp>, cx: 
                         .child(display.into_owned()),
                 ),
         )
-        .child(
-            row(i18n::t(cx, "settings_field_key"), None, cx)
-                .child(password_field_child(shell.settings_key_input.clone())),
-        )
+        .child(form_key_field(
+            i18n::t(cx, "settings_field_key"),
+            shell.settings_key_input.clone(),
+            cx,
+        ))
         .child(hint(i18n::t(cx, "settings_field_key_hint"), cx))
         .child(
             div()
@@ -1712,38 +1713,41 @@ fn picker_custom_form(shell: &PidoApp, view: &Entity<PidoApp>, cx: &App) -> Div 
                 .text_color(colors.fg)
                 .child(i18n::t(cx, "picker_custom_card").to_string()),
         )
+        .child(form_field(
+            i18n::t(cx, "settings_field_provider"),
+            shell.settings_new_provider_input.clone(),
+            cx,
+        ))
+        .child(form_field(
+            i18n::t(cx, "settings_field_base_url"),
+            shell.settings_base_url_input.clone(),
+            cx,
+        ))
         .child(
-            row(i18n::t(cx, "settings_field_provider"), None, cx)
-                .child(field_child(shell.settings_new_provider_input.clone(), cx)),
-        )
-        .child(
-            row(i18n::t(cx, "settings_field_base_url"), None, cx)
-                .child(field_child(shell.settings_base_url_input.clone(), cx)),
-        )
-        .child(
-            row(i18n::t(cx, "settings_field_api"), None, cx).child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(colors.border)
-                    .p_1()
-                    .children(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.fg_subtle)
+                        .child(i18n::t(cx, "settings_field_api").to_string()),
+                )
+                .child(
+                    div().flex().flex_wrap().gap_1().children(
                         [
-                            "openai-completions",
-                            "openai-responses",
-                            "anthropic-messages",
-                            "google-generative-ai",
+                            ("openai-completions", "OpenAI 兼容"),
+                            ("openai-responses", "OpenAI Responses"),
+                            ("anthropic-messages", "Anthropic"),
+                            ("google-generative-ai", "Google GenAI"),
                         ]
                         .iter()
-                        .map(|api| {
+                        .map(|(api, label)| {
                             seg(
                                 gpui::ElementId::Name(SharedString::from(format!("pickapi-{api}"))),
-                                SharedString::from(*api),
-                                false,
+                                SharedString::from(*label),
+                                shell.settings_api_choice == *api,
                                 view,
                                 cx,
                                 {
@@ -1756,16 +1760,18 @@ fn picker_custom_form(shell: &PidoApp, view: &Entity<PidoApp>, cx: &App) -> Div 
                             )
                         }),
                     ),
-            ),
+                ),
         )
-        .child(
-            row(i18n::t(cx, "settings_field_model"), None, cx)
-                .child(field_child(shell.settings_model_id_input.clone(), cx)),
-        )
-        .child(
-            row(i18n::t(cx, "settings_field_key"), None, cx)
-                .child(password_field_child(shell.settings_key_input.clone())),
-        )
+        .child(form_field(
+            i18n::t(cx, "settings_field_model"),
+            shell.settings_model_id_input.clone(),
+            cx,
+        ))
+        .child(form_key_field(
+            i18n::t(cx, "settings_field_key"),
+            shell.settings_key_input.clone(),
+            cx,
+        ))
         .child(hint(i18n::t(cx, "settings_custom_hint"), cx))
         .child(
             div()
@@ -1816,6 +1822,49 @@ fn password_field_child(field: Option<Entity<TextInput>>) -> Div {
     })
 }
 
+/// A dialog-form field: small label above, full-width input below. Row
+/// layouts squeeze the label into nothing once the control is a seg group
+/// or a long input, so dialog forms stack instead.
+fn form_field(label: SharedString, field: Option<Entity<TextInput>>, cx: &App) -> Div {
+    let colors = &cx.theme().colors;
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors.fg_subtle)
+                .child(label.to_string()),
+        )
+        .child(div().w_full().child(match field {
+            Some(field) => Input::new(&field).size(ControlSize::Sm).into_any_element(),
+            None => div().child("-").into_any_element(),
+        }))
+}
+
+/// The dialog-form variant of the masked key input.
+fn form_key_field(label: SharedString, field: Option<Entity<TextInput>>, cx: &App) -> Div {
+    let colors = &cx.theme().colors;
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors.fg_subtle)
+                .child(label.to_string()),
+        )
+        .child(
+            div().w_full().child(match field {
+                Some(field) => ely_gpui_component::forms::PasswordInput::new(&field)
+                    .size(ControlSize::Sm)
+                    .into_any_element(),
+                None => div().child("-").into_any_element(),
+            }),
+        )
+}
 /// The OAuth login's card: provider, live tail of pi's output, the sign-in
 /// URL as a fallback if the browser did not open, and one answer line for
 /// the flows that paste a code or pick a method. When the process is gone
