@@ -960,6 +960,9 @@ fn provider_column(
         .flex()
         .flex_col()
         .gap_1()
+        .border_r_1()
+        .border_color(colors.border)
+        .pr_3()
         .child(
             div()
                 .id("provider-list")
@@ -1018,20 +1021,30 @@ fn provider_column(
     }));
     column = column.child(
         div()
+            .id("open-provider-picker")
             .flex_none()
-            .border_t_1()
-            .border_color(colors.border)
-            .pt_2()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(colors.fg_muted)
+            .hover(|row| row.bg(colors.hover).text_color(colors.fg))
             .child(
-                Button::new("open-provider-picker", i18n::t(cx, "models_add_provider"))
-                    .variant(ButtonVariant::Ghost)
-                    .on_click({
-                        let view = view.clone();
-                        move |_, _, cx| {
-                            view.update(cx, |shell, cx| shell.open_models_picker(cx));
-                        }
-                    }),
-            ),
+                Icon::new(IconName::Plus)
+                    .size(IconSize::Sm)
+                    .color(colors.fg_subtle),
+            )
+            .child(i18n::t(cx, "models_add_provider").to_string())
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    view.update(cx, |shell, cx| shell.open_models_picker(cx));
+                }
+            }),
     );
     column
 }
@@ -1075,42 +1088,87 @@ fn provider_detail(
         None => i18n::t(cx, "cred_env"),
     };
 
-    let mut pane = div().flex_1().min_w_0().flex().flex_col().gap_3().child(
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(provider_tile(
-                display.chars().next().map(String::from).unwrap_or_default(),
-                cx,
-            ))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.fg)
-                    .child(display.into_owned()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(colors.info_subtle)
-                    .text_color(colors.info)
-                    .text_xs()
-                    .child(kind.to_string()),
-            )
-            .child(div().flex_1())
-            .child(div().size(px(8.)).rounded_full().bg(dot))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(colors.fg_muted)
-                    .child(status.to_string()),
-            ),
-    );
+    // The header's right side is the primary action plus the connection
+    // status, per the reference layout (dot, status, button).
+    let primary = if credential.is_some() {
+        Button::new(
+            gpui::ElementId::Name(SharedString::from(format!("logout-{provider}"))),
+            i18n::t(cx, "provider_logout"),
+        )
+        .variant(ButtonVariant::Secondary)
+        .on_click({
+            let view = view.clone();
+            let provider = provider.clone();
+            move |_, _, cx| {
+                view.update(cx, |shell, cx| {
+                    shell.open_logout_confirm(provider.clone(), cx)
+                });
+            }
+        })
+    } else if is_oauth {
+        Button::new(
+            gpui::ElementId::Name(SharedString::from(format!("login-{provider}"))),
+            i18n::t(cx, "provider_login"),
+        )
+        .variant(ButtonVariant::Secondary)
+        .on_click({
+            let view = view.clone();
+            let provider = provider.clone();
+            move |_, _, cx| {
+                view.update(cx, |shell, cx| {
+                    shell.start_oauth_login(provider.clone(), cx)
+                });
+            }
+        })
+    } else {
+        Button::new("detail-no-action", i18n::t(cx, "provider_login"))
+            .variant(ButtonVariant::Secondary)
+            .disabled(true)
+    };
+    let mut pane = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .pl_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(provider_tile(
+                    display.chars().next().map(String::from).unwrap_or_default(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.fg)
+                        .child(display.into_owned()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(colors.info_subtle)
+                        .text_color(colors.info)
+                        .text_xs()
+                        .child(kind.to_string()),
+                )
+                .child(div().flex_1())
+                .child(primary)
+                .child(div().size(px(8.)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.fg_muted)
+                        .child(status.to_string()),
+                ),
+        );
 
     // Description line, matching pi's own provider-page wording.
     pane = pane.child(
@@ -1124,70 +1182,30 @@ fn provider_detail(
             }),
     );
 
-    // Actions: sign-in for the subscription flows, sign-out where pido
-    // manages the credential, a key field for unconnected key providers.
-    let mut actions = div().flex().items_center().gap_2();
-    if credential.is_some() {
-        actions = actions.child(
-            Button::new(
-                gpui::ElementId::Name(SharedString::from(format!("logout-{provider}"))),
-                i18n::t(cx, "provider_logout"),
-            )
-            .variant(ButtonVariant::Secondary)
-            .on_click({
-                let view = view.clone();
-                let provider = provider.clone();
-                move |_, _, cx| {
-                    view.update(cx, |shell, cx| {
-                        shell.open_logout_confirm(provider.clone(), cx)
-                    });
-                }
-            }),
-        );
-    }
-    if is_oauth {
-        actions = actions.child(
-            Button::new(
-                gpui::ElementId::Name(SharedString::from(format!("login-{provider}"))),
-                i18n::t(cx, "provider_login"),
-            )
-            .variant(ButtonVariant::Secondary)
-            .on_click({
-                let view = view.clone();
-                let provider = provider.clone();
-                move |_, _, cx| {
-                    view.update(cx, |shell, cx| {
-                        shell.start_oauth_login(provider.clone(), cx)
-                    });
-                }
-            }),
-        );
-    }
+    // Not configured key provider: a key field right here connects it (env
+    // vars may already be doing the job — the status dot says so).
     if credential.is_none() && !is_oauth {
-        // Not configured: a key field right here connects it (env vars may
-        // already be doing the job — the status dot says so).
         pane = pane.child(
             row(i18n::t(cx, "settings_field_key"), None, cx)
-                .child(password_field_child(shell.settings_key_input.clone())),
-        );
-        actions = actions.child(
-            Button::new(
-                gpui::ElementId::Name(SharedString::from(format!("save-key-{provider}"))),
-                i18n::t(cx, "save"),
-            )
-            .variant(ButtonVariant::Secondary)
-            .on_click({
-                let view = view.clone();
-                let provider = provider.clone();
-                move |_, _, cx| {
-                    view.update(cx, |shell, cx| {
-                        shell.save_provider_key(provider.clone(), cx)
-                    });
-                }
-            }),
+                .child(password_field_child(shell.settings_key_input.clone()))
+                .child(
+                    Button::new(
+                        gpui::ElementId::Name(SharedString::from(format!("save-key-{provider}"))),
+                        i18n::t(cx, "save"),
+                    )
+                    .variant(ButtonVariant::Secondary)
+                    .on_click({
+                        let view = view.clone();
+                        let provider = provider.clone();
+                        move |_, _, cx| {
+                            view.update(cx, |shell, cx| {
+                                shell.save_provider_key(provider.clone(), cx)
+                            });
+                        }
+                    }),
+                ),
         );
     }
-    pane = pane.child(actions);
 
     // An env-var-backed provider without a stored credential: say where the
     // credential lives so sign-out's absence reads as intended.
