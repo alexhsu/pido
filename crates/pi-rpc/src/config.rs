@@ -225,6 +225,52 @@ pub fn provider_display_name(id: &str) -> std::borrow::Cow<'_, str> {
         .unwrap_or_else(|| std::borrow::Cow::Owned(id.to_string()))
 }
 
+/// The models pi knows for one provider, as (id, name) pairs. Sources: the
+/// dynamically refreshed catalog (`models-store.json`), then a custom
+/// provider's own `models.json` entry. Empty when pi has never refreshed
+/// the provider's catalog — its picker section simply shows a hint.
+pub fn provider_models(agent_dir: &Path, provider: &str) -> Vec<(String, String)> {
+    let mut models: Vec<(String, String)> = Vec::new();
+    if let Ok(value) = read_json(&agent_dir.join("models-store.json"))
+        && let Some(entries) = value
+            .get(provider)
+            .and_then(|entry| entry.get("models"))
+            .and_then(serde_json::Value::as_array)
+    {
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(id);
+            models.push((id.to_string(), name.to_string()));
+        }
+    }
+    if models.is_empty()
+        && let Ok(value) = read_json(&agent_dir.join("models.json"))
+        && let Some(entries) = value
+            .get("providers")
+            .and_then(|providers| providers.get(provider))
+            .and_then(|entry| entry.get("models"))
+            .and_then(serde_json::Value::as_array)
+    {
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(id);
+            models.push((id.to_string(), name.to_string()));
+        }
+    }
+    models.dedup_by(|a, b| a.0 == b.0);
+    models
+}
+
 /// How many models pi has cached per provider, from the dynamically
 /// refreshed catalog (`models-store.json`, a `{provider: {models: [...]}}`
 /// map). Providers pi has not refreshed yet are simply absent — the picker
@@ -801,6 +847,52 @@ mod tests {
             auth_credentials(empty.path()),
             vec![("openai".to_string(), "api_key".to_string())]
         );
+    }
+
+    #[test]
+    fn provider_models_reads_the_store_then_custom_models_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("models-store.json"),
+            r#"{"deepseek":{"models":[{"id":"deepseek-v4-flash","name":"DeepSeek V4 Flash"},{"id":"deepseek-reasoner","name":"DeepSeek Reasoner"}]}}"#,
+        )
+        .expect("write");
+        let models = provider_models(dir.path(), "deepseek");
+        assert_eq!(
+            models,
+            vec![
+                (
+                    "deepseek-v4-flash".to_string(),
+                    "DeepSeek V4 Flash".to_string()
+                ),
+                (
+                    "deepseek-reasoner".to_string(),
+                    "DeepSeek Reasoner".to_string()
+                ),
+            ]
+        );
+        // A provider without a cached catalog falls back to its custom
+        // models.json entry; entries without a name display their id.
+        std::fs::write(
+            dir.path().join("models.json"),
+            r#"{"providers":{"my-gateway":{"models":[{"id":"gateway-mini","name":"Gateway Mini"}]}}}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            provider_models(dir.path(), "my-gateway"),
+            vec![("gateway-mini".to_string(), "Gateway Mini".to_string())]
+        );
+        let no_name = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            no_name.path().join("models.json"),
+            r#"{"providers":{"bare":{"models":[{"id":"only-id"}]}}}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            provider_models(no_name.path(), "bare"),
+            vec![("only-id".to_string(), "only-id".to_string())]
+        );
+        assert!(provider_models(dir.path(), "unknown").is_empty());
     }
 
     #[test]

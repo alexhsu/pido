@@ -175,10 +175,8 @@ pub struct PidoApp {
     /// without this the composer behind the scrim keeps the focus and typing
     /// lands in the chat draft.
     pub settings_focus: FocusHandle,
-    /// Edit fields for pi's startup defaults and the add-extension row;
-    /// created when the window opens, dropped when it closes.
-    pub settings_provider_input: Option<gpui::Entity<TextInput>>,
-    pub settings_model_input: Option<gpui::Entity<TextInput>>,
+    /// The add-extension row's field; created when the window opens,
+    /// dropped when it closes.
     pub settings_ext_input: Option<gpui::Entity<TextInput>>,
     /// Which scope the add-extension row writes to.
     pub ext_add_scope: pi_rpc::resources::Scope,
@@ -360,8 +358,6 @@ impl PidoApp {
             settings_open: None,
             settings_snapshot: None,
             settings_focus: cx.focus_handle(),
-            settings_provider_input: None,
-            settings_model_input: None,
             settings_ext_input: None,
             ext_add_scope: pi_rpc::resources::Scope::User,
             confirm_logout: None,
@@ -2452,24 +2448,6 @@ impl PidoApp {
             .unwrap_or_default();
         let project_cwd = self.slot().state.read(cx).cwd.clone();
         let snapshot = settings::SettingsSnapshot::load(project_cwd.as_deref(), ready);
-        // Seed the edit fields from the snapshot; the save actions read them
-        // back, so they must exist for as long as the window does.
-        let provider = snapshot.setting_str("defaultProvider").unwrap_or_default();
-        let model = snapshot.setting_str("defaultModel").unwrap_or_default();
-        self.settings_provider_input = Some(cx.new(|cx| {
-            let mut input = TextInput::new(window, cx);
-            if !provider.is_empty() {
-                input.set_text(&provider, cx);
-            }
-            input
-        }));
-        self.settings_model_input = Some(cx.new(|cx| {
-            let mut input = TextInput::new(window, cx);
-            if !model.is_empty() {
-                input.set_text(&model, cx);
-            }
-            input
-        }));
         self.settings_ext_input = Some(cx.new(|cx| TextInput::new(window, cx)));
         self.settings_new_provider_input = Some(cx.new(|cx| TextInput::new(window, cx)));
         self.settings_key_input = Some(cx.new(|cx| TextInput::new(window, cx).masked()));
@@ -2500,8 +2478,6 @@ impl PidoApp {
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = None;
         self.settings_snapshot = None;
-        self.settings_provider_input = None;
-        self.settings_model_input = None;
         self.settings_ext_input = None;
         self.settings_new_provider_input = None;
         self.settings_key_input = None;
@@ -2546,52 +2522,71 @@ impl PidoApp {
         cx.notify();
     }
 
-    /// Persist the provider/model fields next to pi's own defaults.
-    pub fn save_pi_defaults(&mut self, cx: &mut Context<Self>) {
-        let provider = self
-            .settings_provider_input
+    /// The global settings file the provider defaults write into.
+    fn provider_settings_path(&self) -> Option<std::path::PathBuf> {
+        self.settings_snapshot
+            .as_ref()?
+            .agent_dir
             .as_ref()
-            .map(|field| field.read(cx).text().trim().to_string())
-            .unwrap_or_default();
-        let model = self
-            .settings_model_input
-            .as_ref()
-            .map(|field| field.read(cx).text().trim().to_string())
-            .unwrap_or_default();
-        if provider.is_empty() && model.is_empty() {
-            return;
-        }
-        let Some(agent_dir) = self
-            .settings_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.agent_dir.clone())
-        else {
+            .map(|dir| pi_rpc::config::agent_settings_path(dir))
+    }
+
+    /// Mark a provider as pi's startup default (`defaultProvider`). Running
+    /// sessions keep their model; new sessions start from it.
+    pub fn set_default_provider(&mut self, provider: String, cx: &mut Context<Self>) {
+        let Some(path) = self.provider_settings_path() else {
             return;
         };
-        let path = pi_rpc::config::agent_settings_path(&agent_dir);
         let result = pi_rpc::config::write_json_atomic(&path, |value| {
-            if !provider.is_empty() {
-                value["defaultProvider"] = serde_json::Value::String(provider);
-            }
-            if !model.is_empty() {
-                value["defaultModel"] = serde_json::Value::String(model);
-            }
+            value["defaultProvider"] = serde_json::Value::String(provider.clone());
         });
         self.after_settings_write(result, cx);
     }
 
-    /// Persist pi's startup thinking level.
-    pub fn set_default_thinking(&mut self, level: String, cx: &mut Context<Self>) {
-        let Some(agent_dir) = self
-            .settings_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.agent_dir.clone())
-        else {
+    /// Mark a model as pi's startup default. The model's provider becomes
+    /// the default provider too — the two settings only mean something
+    /// together (`defaultProvider` + `defaultModel`).
+    pub fn set_default_model(&mut self, provider: String, model: String, cx: &mut Context<Self>) {
+        let Some(path) = self.provider_settings_path() else {
             return;
         };
-        let path = pi_rpc::config::agent_settings_path(&agent_dir);
         let result = pi_rpc::config::write_json_atomic(&path, |value| {
-            value["defaultThinkingLevel"] = serde_json::Value::String(level);
+            value["defaultProvider"] = serde_json::Value::String(provider.clone());
+            value["defaultModel"] = serde_json::Value::String(model);
+        });
+        self.after_settings_write(result, cx);
+    }
+
+    /// Store a per-model thinking level under pi's `modelThinkingLevels`
+    /// (`provider/model` keyed). `off` removes the entry, falling back to
+    /// pi's global default.
+    pub fn set_model_thinking(
+        &mut self,
+        provider: String,
+        model: String,
+        level: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.provider_settings_path() else {
+            return;
+        };
+        let result = pi_rpc::config::write_json_atomic(&path, |value| {
+            let key = format!("{provider}/{model}");
+            if level == "off" {
+                if let Some(map) = value
+                    .get_mut("modelThinkingLevels")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    map.remove(&key);
+                }
+            } else {
+                let map = value
+                    .as_object_mut()
+                    .expect("settings stay objects")
+                    .entry("modelThinkingLevels".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                map[key.as_str()] = serde_json::Value::String(level);
+            }
         });
         self.after_settings_write(result, cx);
     }

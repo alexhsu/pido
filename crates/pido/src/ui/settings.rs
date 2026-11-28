@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use ely_gpui_component::buttons::{Button, ButtonVariant, IconButton};
 use ely_gpui_component::forms::{Input, Switch, TextInput};
+use ely_gpui_component::menus::DropdownMenu;
 use ely_gpui_component::primitives::{Icon, IconName};
 use ely_gpui_component::theme::{ActiveTheme, ControlSize, IconSize};
 use gpui::{
@@ -148,6 +149,16 @@ impl SettingsSnapshot {
         if let Some(agent_dir) = self.agent_dir.as_deref() {
             self.auth_credentials = config::auth_credentials(agent_dir);
         }
+    }
+
+    /// pi's stored thinking level for one model
+    /// (`modelThinkingLevels["provider/model"]`), when set.
+    pub(crate) fn model_thinking(&self, provider: &str, model: &str) -> Option<String> {
+        self.pi_settings
+            .get("modelThinkingLevels")?
+            .get(format!("{provider}/{model}"))?
+            .as_str()
+            .map(String::from)
     }
 
     pub(crate) fn setting_str(&self, key: &str) -> Option<String> {
@@ -797,7 +808,6 @@ fn models_page(
     view: &Entity<PidoApp>,
     cx: &App,
 ) -> Div {
-    let colors = &cx.theme().colors;
     // Only what is actually set up: a stored credential, or a provider whose
     // check passes right now (env-var-backed).
     let mut providers: Vec<String> = snapshot
@@ -812,71 +822,13 @@ fn models_page(
     // The manager fills the pane: left column lists providers with the add
     // button pinned at the bottom, the right pane shows the selection's
     // detail; the add-provider picker floats over both when open.
-    // The add-provider picker renders at the settings window's root layer
-    // (`models_picker_overlay_root`, mounted beside the settings scrim) — an
-    // absolute overlay deep inside this scrollable page does not get a
-    // proper containing block, and its card spills over the page.
     let manager = div()
+        .flex_1()
+        .min_h_0()
         .flex()
         .gap_4()
-        .min_h_0()
         .child(provider_column(shell, snapshot, &providers, view, cx))
         .child(provider_detail(shell, snapshot, view, cx));
-
-    // pi's startup defaults, editable in place. pi reads them at startup, so
-    // a running session keeps its model until it restarts.
-    let defaults_block = section(i18n::t(cx, "settings_pi_defaults"), cx)
-        .child(
-            row(i18n::t(cx, "settings_default_provider"), None, cx)
-                .child(field_child(shell.settings_provider_input.clone(), cx)),
-        )
-        .child(
-            row(i18n::t(cx, "settings_default_model"), None, cx)
-                .child(field_child(shell.settings_model_input.clone(), cx)),
-        )
-        .child(
-            row(i18n::t(cx, "settings_default_thinking"), None, cx).child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(colors.border)
-                    .p_1()
-                    .children(config::DEFAULT_THINKING_LEVELS.iter().map(|level| {
-                        let level = *level;
-                        let slug = SharedString::from(level);
-                        seg(
-                            gpui::ElementId::Name(SharedString::from(format!("default-{level}"))),
-                            slug,
-                            snapshot.setting_str("defaultThinkingLevel").as_deref() == Some(level),
-                            view,
-                            cx,
-                            {
-                                let level = level.to_string();
-                                move |shell, cx| shell.set_default_thinking(level.clone(), cx)
-                            },
-                        )
-                    })),
-            ),
-        )
-        .child(
-            div().flex().child(
-                Button::new(
-                    "settings-save-defaults",
-                    i18n::t(cx, "settings_save_defaults"),
-                )
-                .variant(ButtonVariant::Secondary)
-                .on_click({
-                    let view = view.clone();
-                    move |_, _, cx| {
-                        view.update(cx, |shell, cx| shell.save_pi_defaults(cx));
-                    }
-                }),
-            ),
-        );
 
     // Reveal buttons for the backing files, plus a sign-in status refresh.
     let agent_dir = snapshot
@@ -896,6 +848,7 @@ fn models_page(
         agent_dir.clone()
     };
     let buttons = div()
+        .flex_none()
         .flex()
         .gap_2()
         .child(
@@ -919,13 +872,16 @@ fn models_page(
                 }),
         );
 
+    // The manager takes the whole pane; the login card (when a flow runs)
+    // and the file buttons ride under it.
     div()
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap_4()
         .child(manager)
         .child(oauth_login_area(shell, view, cx))
-        .child(defaults_block)
         .child(buttons)
 }
 
@@ -955,7 +911,89 @@ fn provider_column(
     cx: &App,
 ) -> Div {
     let colors = &cx.theme().colors;
-    let mut column = div()
+    // The rows must be children of the scroll div itself: an empty
+    // flex-growing list beside them swallows the whole column height and
+    // pushes every row out of view once the manager fills the pane.
+    let rows = div()
+        .id("provider-list")
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .overflow_y_scroll()
+        .children(providers.iter().map(|provider| {
+            let selected = shell.models_selected.as_deref() == Some(provider.as_str());
+            let ready = snapshot
+                .ready_providers
+                .iter()
+                .any(|ready| ready == provider);
+            let name = config::provider_display_name(provider);
+            div()
+                .id(gpui::ElementId::Name(SharedString::from(format!(
+                    "prov-{provider}"
+                ))))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |row| row.bg(colors.selection))
+                .when(!selected, |row| row.hover(|row| row.bg(colors.hover)))
+                .child(provider_tile(
+                    name.chars().next().map(String::from).unwrap_or_default(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(if selected { colors.fg } else { colors.fg_muted })
+                        .child(name.into_owned()),
+                )
+                .child(div().size(px(6.)).rounded_full().bg(if ready {
+                    colors.success
+                } else {
+                    colors.fg_subtle
+                }))
+                .on_click({
+                    let view = view.clone();
+                    let provider = provider.clone();
+                    move |_, _, cx| {
+                        view.update(cx, |shell, cx| shell.select_provider(provider.clone(), cx));
+                    }
+                })
+        }));
+    let add_row = div()
+        .id("open-provider-picker")
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(colors.fg_muted)
+        .hover(|row| row.bg(colors.hover).text_color(colors.fg))
+        .child(
+            Icon::new(IconName::Plus)
+                .size(IconSize::Sm)
+                .color(colors.fg_subtle),
+        )
+        .child(i18n::t(cx, "models_add_provider").to_string())
+        .on_click({
+            let view = view.clone();
+            move |_, _, cx| {
+                view.update(cx, |shell, cx| shell.open_models_picker(cx));
+            }
+        });
+    div()
         .flex_none()
         .w(px(190.))
         .flex()
@@ -964,90 +1002,15 @@ fn provider_column(
         .border_r_1()
         .border_color(colors.border)
         .pr_3()
+        .child(rows)
         .child(
             div()
-                .id("provider-list")
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .overflow_y_scroll(),
-        );
-    column = column.children(providers.iter().map(|provider| {
-        let selected = shell.models_selected.as_deref() == Some(provider.as_str());
-        let ready = snapshot
-            .ready_providers
-            .iter()
-            .any(|ready| ready == provider);
-        let name = config::provider_display_name(provider);
-        div()
-            .id(gpui::ElementId::Name(SharedString::from(format!(
-                "prov-{provider}"
-            ))))
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1p5()
-            .rounded_md()
-            .cursor_pointer()
-            .when(selected, |row| row.bg(colors.selection))
-            .when(!selected, |row| row.hover(|row| row.bg(colors.hover)))
-            .child(provider_tile(
-                name.chars().next().map(String::from).unwrap_or_default(),
-                cx,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(if selected { colors.fg } else { colors.fg_muted })
-                    .child(name.into_owned()),
-            )
-            .child(div().size(px(6.)).rounded_full().bg(if ready {
-                colors.success
-            } else {
-                colors.fg_subtle
-            }))
-            .on_click({
-                let view = view.clone();
-                let provider = provider.clone();
-                move |_, _, cx| {
-                    view.update(cx, |shell, cx| shell.select_provider(provider.clone(), cx));
-                }
-            })
-    }));
-    column = column.child(
-        div()
-            .id("open-provider-picker")
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .px_2()
-            .py_1p5()
-            .rounded_md()
-            .cursor_pointer()
-            .text_sm()
-            .text_color(colors.fg_muted)
-            .hover(|row| row.bg(colors.hover).text_color(colors.fg))
-            .child(
-                Icon::new(IconName::Plus)
-                    .size(IconSize::Sm)
-                    .color(colors.fg_subtle),
-            )
-            .child(i18n::t(cx, "models_add_provider").to_string())
-            .on_click({
-                let view = view.clone();
-                move |_, _, cx| {
-                    view.update(cx, |shell, cx| shell.open_models_picker(cx));
-                }
-            }),
-    );
-    column
+                .flex_none()
+                .border_t_1()
+                .border_color(colors.border)
+                .pt_2()
+                .child(add_row),
+        )
 }
 
 /// The right pane: the selected provider's detail. The add flow renders
@@ -1171,7 +1134,10 @@ fn provider_detail(
                 ),
         );
 
-    // Description line, matching pi's own provider-page wording.
+    // Description line, matching pi's own provider-page wording, then the
+    // default-provider control: a tag when this provider is the startup
+    // default, an action when it is not.
+    let is_default_provider = snapshot.setting_str("defaultProvider").as_deref() == Some(&provider);
     pane = pane.child(
         div()
             .text_sm()
@@ -1180,6 +1146,42 @@ fn provider_detail(
                 i18n::t(cx, "oauth_desc_sub").to_string()
             } else {
                 i18n::t(cx, "api_key_desc_sub").to_string()
+            }),
+    );
+    pane = pane.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(if is_default_provider {
+                div()
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(colors.success_subtle)
+                    .text_color(colors.success)
+                    .text_xs()
+                    .child(i18n::t(cx, "models_default_provider_tag").to_string())
+                    .into_any_element()
+            } else {
+                Button::new(
+                    gpui::ElementId::Name(SharedString::from(format!(
+                        "default-provider-{provider}"
+                    ))),
+                    i18n::t(cx, "models_set_default_provider"),
+                )
+                .variant(ButtonVariant::Secondary)
+                .on_click({
+                    let view = view.clone();
+                    let provider = provider.clone();
+                    move |_, _, cx| {
+                        view.update(cx, |shell, cx| {
+                            shell.set_default_provider(provider.clone(), cx)
+                        });
+                    }
+                })
+                .into_any_element()
             }),
     );
 
@@ -1213,6 +1215,116 @@ fn provider_detail(
     if credential.is_none() {
         pane = pane.child(hint(i18n::t(cx, "cred_env_hint"), cx));
     }
+
+    // The provider's models, each with the startup-default pick and a
+    // per-model thinking level (pi's `modelThinkingLevels`).
+    let models = snapshot
+        .agent_dir
+        .as_deref()
+        .map(|dir| config::provider_models(dir, &provider))
+        .unwrap_or_default();
+    let default_model = snapshot.setting_str("defaultModel");
+    let mut models_block = div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(section(i18n::t(cx, "models_section"), cx));
+    if models.is_empty() {
+        models_block = models_block.child(hint(i18n::t(cx, "models_empty_hint"), cx));
+    } else {
+        let mut rows = div()
+            .id("provider-models")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .overflow_y_scroll();
+        for (model_id, model_name) in models {
+            let is_default_model = default_model.as_deref() == Some(model_id.as_str());
+            let level = snapshot
+                .model_thinking(&provider, &model_id)
+                .unwrap_or_else(|| i18n::t(cx, "models_thinking_default").to_string());
+            rows = rows.child(
+                row(SharedString::from(model_name.clone()), None, cx)
+                    .child(if is_default_model {
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(colors.success_subtle)
+                            .text_color(colors.success)
+                            .text_xs()
+                            .child(i18n::t(cx, "models_default_model_tag").to_string())
+                            .into_any_element()
+                    } else {
+                        Button::new(
+                            gpui::ElementId::Name(SharedString::from(format!(
+                                "default-model-{provider}-{model_id}"
+                            ))),
+                            i18n::t(cx, "models_set_default_model"),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .on_click({
+                            let view = view.clone();
+                            let provider = provider.clone();
+                            let model_id = model_id.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |shell, cx| {
+                                    shell.set_default_model(provider.clone(), model_id.clone(), cx)
+                                });
+                            }
+                        })
+                        .into_any_element()
+                    })
+                    .child({
+                        let view = view.clone();
+                        let provider = provider.clone();
+                        let model_id = model_id.clone();
+                        DropdownMenu::new(
+                            gpui::ElementId::Name(SharedString::from(format!(
+                                "thinking-{provider}-{model_id}"
+                            ))),
+                            SharedString::from(format!("{} {level}", i18n::t(cx, "thinking"))),
+                            {
+                                let mut menu = ely_gpui_component::menus::Menu::new();
+                                for candidate in config::DEFAULT_THINKING_LEVELS {
+                                    let checked = *candidate == level;
+                                    menu = menu.item(
+                                        ely_gpui_component::menus::MenuItem::radio(
+                                            SharedString::from(*candidate),
+                                            checked,
+                                        )
+                                        .on_click({
+                                            let view = view.clone();
+                                            let provider = provider.clone();
+                                            let model_id = model_id.clone();
+                                            let level = level.to_string();
+                                            move |_, cx| {
+                                                view.update(cx, |shell, cx| {
+                                                    shell.set_model_thinking(
+                                                        provider.clone(),
+                                                        model_id.clone(),
+                                                        level.clone(),
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        }),
+                                    );
+                                }
+                                menu
+                            },
+                        )
+                    }),
+            );
+        }
+        models_block = models_block.child(rows);
+    }
+    pane = pane.child(models_block);
     pane
 }
 
