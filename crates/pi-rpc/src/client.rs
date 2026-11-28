@@ -46,11 +46,6 @@ pub(crate) fn next_request_id() -> String {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Overrides where `pi` lives. A GUI launch (a `.desktop` entry or an
-/// AppImage on Linux) inherits the session's `PATH`, not the shell's, so the
-/// directory an installer appended to `~/.bashrc` is invisible to it.
-pub const PI_PATH_ENV: &str = "PIDO_PI_PATH";
-
 /// User directories that hold `pi` but are rarely on a desktop session's
 /// `PATH`: the pi installer's own bin, and the usual per-user package
 /// managers. Searched only after `PATH`.
@@ -77,22 +72,69 @@ const UNIX_PI_ROOTS: &[&str] = &[
     "/nix/var/nix/profiles/default/bin",
 ];
 
-/// Resolve the actual pi executable to spawn.
+/// How to spawn pi: a program plus its leading arguments. The usual form is
+/// one executable (`/path/pi`, no args); the bundled form runs
+/// `node <pi-bundle>/dist/bundle/cli.js`, which also works on Windows where
+/// npm only ships a `.cmd` shim that `CreateProcess` cannot exec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl PiCommand {
+    /// A plain single-executable pi invocation.
+    pub fn system(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+        }
+    }
+
+    /// Human-readable form for logs and banners.
+    pub fn display(&self) -> String {
+        if self.args.is_empty() {
+            self.program.display().to_string()
+        } else {
+            format!("{} {}", self.program.display(), self.args.join(" "))
+        }
+    }
+}
+
+/// Overrides where `pi` lives. A GUI launch (a `.desktop` entry or an
+/// AppImage on Linux) inherits the session's `PATH`, not the shell's, so the
+/// directory an installer appended to `~/.bashrc` is invisible to it.
+pub const PI_PATH_ENV: &str = "PIDO_PI_PATH";
+
+/// Overrides the bundled pi search (a directory holding `package.json` and
+/// `dist/bundle/cli.js`). Point it at an extracted bundle for testing.
+pub const PI_BUNDLE_ENV: &str = "PIDO_PI_BUNDLE";
+
+/// Resolve how to spawn pi.
 ///
 /// A bare `pi` is searched for explicitly instead of being handed to
 /// `Command::new`: Windows needs the `pi.cmd` npm shim (std does no `PATHEXT`
 /// lookup), and on Unix a desktop-launched app has a `PATH` that misses the
 /// directories installers write to, so the well-known ones are tried after
-/// `PATH`. An explicit path — or [`PI_PATH_ENV`] — always wins.
-fn resolve_pi_program(program: &Path) -> PathBuf {
-    let is_bare_name = program.parent().is_none_or(|p| p.as_os_str().is_empty());
-    if !is_bare_name || program.extension().is_some() {
-        return program.to_path_buf();
+/// `PATH`. An explicit path — or [`PI_PATH_ENV`] — always wins. A pi bundled
+/// into the app package (see [`pi_bundle_dir`]) beats the user's `PATH`
+/// tiers so the package works without any install; [`PI_PATH_ENV`] escapes
+/// it for users who want their own pi.
+fn resolve_pi_command(explicit: Option<&Path>) -> PiCommand {
+    let bundle = pi_bundle_dir();
+    resolve_pi_command_with(bundle.as_deref(), explicit)
+}
+
+/// The env-free core of the resolution, split for tests: `bundle_dir` is
+/// what [`pi_bundle_dir`] found (or a fake for testing).
+fn resolve_pi_command_with(bundle_dir: Option<&Path>, explicit: Option<&Path>) -> PiCommand {
+    if let Some(path) = explicit {
+        return PiCommand::system(path);
     }
     if let Some(raw) = std::env::var_os(PI_PATH_ENV) {
         let candidate = PathBuf::from(raw);
         if is_runnable(&candidate) {
-            return candidate;
+            return PiCommand::system(candidate);
         }
         // Set but unusable: say so, then fall through rather than failing the
         // whole connection on a typo.
@@ -101,21 +143,99 @@ fn resolve_pi_program(program: &Path) -> PathBuf {
             candidate.display()
         );
     }
+    if let Some(dir) = bundle_dir
+        && let Some(command) = bundled_pi_command(dir)
+    {
+        log::info!("pi-rpc: using the bundled pi ({})", command.display());
+        return command;
+    }
     #[cfg(windows)]
     if let Some(found) = find_in_dirs(path_dirs(), ["pi.cmd", "pi.exe", "pi.bat"]) {
-        return found;
+        return PiCommand::system(found);
     }
     #[cfg(not(windows))]
     {
         if let Some(found) = find_in_dirs(path_dirs(), ["pi"]) {
-            return found;
+            return PiCommand::system(found);
         }
         if let Some(found) = find_in_unix_fallbacks() {
             log::info!("pi-rpc: pi is not on PATH; using {}", found.display());
-            return found;
+            return PiCommand::system(found);
         }
     }
-    program.to_path_buf()
+    PiCommand::system("pi")
+}
+
+/// The pi bundle packaged with this app, when present: a directory holding
+/// `package.json` and `dist/bundle/cli.js`, plus a runnable `node`.
+fn bundled_pi_command(dir: &Path) -> Option<PiCommand> {
+    let entry = dir.join("dist").join("bundle").join("cli.js");
+    let node =
+        bundled_node(dir).or_else(|| find_in_dirs(path_dirs(), NODE_NAMES.iter().copied()))?;
+
+    Some(PiCommand {
+        program: node,
+        args: vec![entry.display().to_string()],
+    })
+}
+
+/// The `node` executable names to search for. Windows needs the explicit
+/// `.exe` first — std does no `PATHEXT` lookup, the same trap the `pi.cmd`
+/// resolution works around.
+#[cfg(windows)]
+const NODE_NAMES: &[&str] = &["node.exe", "node"];
+#[cfg(not(windows))]
+const NODE_NAMES: &[&str] = &["node"];
+
+/// The node runtime for the bundled pi: the one shipped beside the bundle
+/// (both the official archive layout and a flat Windows copy), then
+/// whatever is on `PATH`.
+fn bundled_node(bundle_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![bundle_dir.join("node").join("bin").join("node")];
+    #[cfg(windows)]
+    candidates.push(bundle_dir.join("node").join("bin").join("node.exe"));
+    candidates.push(bundle_dir.join("node.exe"));
+    candidates.into_iter().find(|path| is_runnable(path))
+}
+
+/// Where the bundled pi lives. The first candidate that holds both
+/// `package.json` and `dist/bundle/cli.js` wins.
+fn pi_bundle_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = std::env::var_os(PI_BUNDLE_ENV) {
+        candidates.push(PathBuf::from(raw));
+    }
+    // An AppImage sets both variables at runtime; the mount dir is the
+    // extraction of the squashfs, so the packaged `usr/share` tree is
+    // directly under it.
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        candidates.push(
+            PathBuf::from(appdir)
+                .join("usr")
+                .join("share")
+                .join("pido")
+                .join("pi-bundle"),
+        );
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("pi-bundle"));
+        // A Linux install tree: <prefix>/bin/pido + <prefix>/share/pido/...
+        if let Some(prefix) = exe_dir.parent() {
+            candidates.push(prefix.join("share").join("pido").join("pi-bundle"));
+        }
+    }
+    pi_bundle_dir_from(&candidates)
+}
+
+/// The first candidate that is a usable pi bundle.
+fn pi_bundle_dir_from(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find_map(|dir| {
+        let usable = dir.join("package.json").is_file()
+            && dir.join("dist").join("bundle").join("cli.js").is_file();
+        usable.then(|| dir.clone())
+    })
 }
 
 /// The directories on `PATH`, in order.
@@ -225,23 +345,32 @@ fn version_key(name: &str) -> (u64, u64, u64) {
 ///
 /// A `pi` resolved outside `PATH` (an nvm, volta or asdf shim, most often) is
 /// usually launched through `#!/usr/bin/env node`, and that `node` sits in the
-/// same directory. Prepending it lets the child run without the user having to
-/// rebuild their desktop session's environment.
-fn pi_command(program: &Path) -> ProcessCommand {
-    let mut command = ProcessCommand::new(program);
-    let Some(dir) = program
+/// same directory — so that directory is prepended. For a bundled pi the
+/// shipped `node`'s directory is prepended instead, so everything the child
+/// spawns finds the same runtime.
+fn pi_command_of(command: &PiCommand) -> ProcessCommand {
+    let mut process = ProcessCommand::new(&command.program);
+    let helper_dir = command
+        .args
+        .first()
+        .map(|entry| Path::new(entry).parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+        .filter(|dir| !dir.as_os_str().is_empty());
+    let dir = command
+        .program
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .filter(|dir| !path_dirs().any(|path_dir| path_dir == *dir))
-    else {
-        return command;
+        .map(Path::to_path_buf)
+        .or(helper_dir);
+    let Some(dir) = dir.filter(|dir| !path_dirs().any(|path_dir| path_dir == *dir)) else {
+        return process;
     };
-    let mut dirs = vec![dir.to_path_buf()];
+    let mut dirs = vec![dir];
     dirs.extend(path_dirs());
     if let Ok(path) = std::env::join_paths(dirs) {
-        command.env("PATH", path);
+        process.env("PATH", path);
     }
-    command
+    process
 }
 
 /// Default bound for `request`. `abort` and `bash` only respond once idle or
@@ -371,9 +500,10 @@ impl PiClient {
         if !config.cwd.exists() {
             anyhow::bail!("working directory does not exist: {}", config.cwd.display());
         }
-        let program = resolve_pi_program(&config.pi_path.clone().unwrap_or_else(|| "pi".into()));
-        let mut command = pi_command(&program);
+        let pi = resolve_pi_command(config.pi_path.as_deref());
+        let mut command = pi_command_of(&pi);
         command
+            .args(&pi.args)
             .args(["--mode", "rpc"])
             .args(&config.extra_args)
             .current_dir(&config.cwd)
@@ -384,7 +514,7 @@ impl PiClient {
         command.creation_flags(CREATE_NO_WINDOW);
         let mut child = command
             .spawn()
-            .map_err(|err| anyhow::anyhow!("failed to spawn pi ({}): {err}", program.display()))?;
+            .map_err(|err| anyhow::anyhow!("failed to spawn pi ({}): {err}", pi.display()))?;
         let stdin = child
             .stdin
             .take()
@@ -806,7 +936,7 @@ fn fail_pending(pending: &Mutex<HashMap<String, Pending>>) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PiProbe {
     /// The CLI ran and reported a version.
-    Ready { program: PathBuf, version: String },
+    Ready { command: PiCommand, version: String },
     /// No usable `pi` executable was found, on `PATH` or in an installer's
     /// directory.
     Missing,
@@ -814,7 +944,7 @@ pub enum PiProbe {
     /// architecture, a missing execute bit, or — most often on Linux — a
     /// `node` the desktop session's `PATH` cannot see.
     Broken {
-        program: PathBuf,
+        command: PiCommand,
         /// How the process ended, as `ExitStatus` words it (exit code or
         /// signal).
         status: String,
@@ -935,11 +1065,11 @@ impl PiProbe {
         match self {
             PiProbe::Ready { .. } | PiProbe::Missing => None,
             PiProbe::Broken {
-                program,
+                command,
                 status,
                 detail,
             } => {
-                let mut text = format!("{} ({status})", program.display());
+                let mut text = format!("{} ({status})", command.display());
                 if !detail.is_empty() {
                     text.push_str(": ");
                     text.push_str(detail);
@@ -949,12 +1079,12 @@ impl PiProbe {
         }
     }
 
-    /// The resolved pi executable, when the CLI is ready. Callers that only
-    /// want to run one more pi command (`auth login` in a terminal) reuse it
-    /// instead of re-resolving.
-    pub fn program(&self) -> Option<&std::path::Path> {
+    /// The resolved pi command, when the CLI is ready. Callers that only
+    /// want to run one more pi command (`auth login`) reuse it instead of
+    /// re-resolving.
+    pub fn command(&self) -> Option<&PiCommand> {
         match self {
-            PiProbe::Ready { program, .. } => Some(program),
+            PiProbe::Ready { command, .. } => Some(command),
             _ => None,
         }
     }
@@ -967,24 +1097,24 @@ impl PiProbe {
 /// to read as "pi is not installed", which sent users looking for the wrong
 /// problem.
 pub fn probe_pi_install(pi_path: Option<&PathBuf>) -> PiProbe {
-    let program = resolve_pi_program(&pi_path.cloned().unwrap_or_else(|| "pi".into()));
-    let mut command = pi_command(&program);
-    command.arg("--version").stdin(Stdio::null());
+    let pi = resolve_pi_command(pi_path.map(Path::new));
+    let mut command = pi_command_of(&pi);
+    command.args(&pi.args).arg("--version").stdin(Stdio::null());
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     match command.output() {
         Ok(output) if output.status.success() => PiProbe::Ready {
-            program,
+            command: pi,
             version: String::from_utf8_lossy(&output.stdout).trim().to_string(),
         },
         Ok(output) => PiProbe::Broken {
-            program,
+            command: pi,
             status: output.status.to_string(),
             detail: first_lines(&String::from_utf8_lossy(&output.stderr), 3),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => PiProbe::Missing,
         Err(error) => PiProbe::Broken {
-            program,
+            command: pi,
             status: error.kind().to_string(),
             detail: error.to_string(),
         },
@@ -1009,9 +1139,10 @@ fn first_lines(text: &str, count: usize) -> String {
 /// `Ok(true)` ready, `Ok(false)` not ready, `Err` when the command itself
 /// could not run. Exit codes: 0 ready, 1 not_ready, 2 error.
 pub fn probe_auth(provider: &str, pi_path: Option<&PathBuf>) -> anyhow::Result<bool> {
-    let program = resolve_pi_program(&pi_path.cloned().unwrap_or_else(|| "pi".into()));
-    let mut command = pi_command(&program);
+    let pi = resolve_pi_command(pi_path.map(Path::new));
+    let mut command = pi_command_of(&pi);
     command
+        .args(&pi.args)
         .args(["auth", "check", "--provider", provider])
         .stdin(Stdio::null());
     #[cfg(windows)]
@@ -1196,6 +1327,128 @@ mod tests {
         );
     }
 
+    /// A fake bundle: package.json + dist/bundle/cli.js (+ optional node).
+    fn fake_bundle() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("dist").join("bundle")).expect("dirs");
+        std::fs::write(dir.path().join("package.json"), "{}").expect("package");
+        std::fs::write(
+            dir.path().join("dist").join("bundle").join("cli.js"),
+            "// cli",
+        )
+        .expect("cli");
+        let bundle = dir.path().to_path_buf();
+        (dir, bundle)
+    }
+
+    #[test]
+    fn pi_bundle_dir_takes_the_first_usable_candidate() {
+        let (dir, bundle) = fake_bundle();
+        // The only usable candidate wins.
+        assert_eq!(
+            pi_bundle_dir_from(&[PathBuf::from("/nowhere"), bundle.clone()]),
+            Some(bundle.clone())
+        );
+        // A directory missing the entry script is not a bundle.
+        let broken = dir.path().join("broken");
+        std::fs::create_dir_all(&broken).expect("broken dir");
+        assert_eq!(
+            pi_bundle_dir_from(&[broken]),
+            None,
+            "no package.json/dist means no bundle"
+        );
+        // Order matters: the first usable one wins.
+        let (dir2, bundle2) = fake_bundle();
+        let _ = dir2;
+        assert_eq!(
+            pi_bundle_dir_from(&[bundle2.clone(), bundle]),
+            Some(bundle2)
+        );
+    }
+
+    #[test]
+    fn resolve_pi_command_prefers_the_bundle_and_its_node() {
+        let (_dir, bundle) = fake_bundle();
+        // The shipped node lives at node/bin/node (the official archive
+        // layout); it becomes the program with the entry script as the
+        // leading argument.
+        let node_dir = bundle.join("node").join("bin");
+        std::fs::create_dir_all(&node_dir).expect("node dir");
+        let node = node_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+        std::fs::write(&node, "").expect("node stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let resolved = resolve_pi_command_with(Some(&bundle), None);
+        assert_eq!(resolved.program, node);
+        assert_eq!(
+            resolved.args,
+            vec![
+                bundle
+                    .join("dist")
+                    .join("bundle")
+                    .join("cli.js")
+                    .display()
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_pi_command_falls_back_without_a_bundle() {
+        // No bundle directory: the search falls through to the user tiers.
+        // The concrete hit is machine-dependent (a bare `pi` on CI, a real
+        // install elsewhere); what matters is that it is the system form,
+        // never the bundled one.
+        let resolved = resolve_pi_command_with(None, None);
+        assert!(
+            resolved.args.is_empty(),
+            "the fallback is a single executable, got {}",
+            resolved.display()
+        );
+        // An explicit path always wins over everything.
+        let explicit = PathBuf::from("/custom/pi");
+        let resolved = resolve_pi_command_with(Some(&explicit), Some(&explicit));
+        assert_eq!(resolved.program, explicit);
+    }
+
+    #[test]
+    fn pi_command_display_covers_both_forms() {
+        assert_eq!(PiCommand::system("pi").display(), "pi");
+        let bundled = PiCommand {
+            program: PathBuf::from("node"),
+            args: vec!["/x/cli.js".to_string()],
+        };
+        assert_eq!(bundled.display(), "node /x/cli.js");
+    }
+
+    #[test]
+    fn the_bundled_command_prepends_the_node_directory_to_path() {
+        let (_dir, bundle) = fake_bundle();
+        let node_dir = bundle.join("node").join("bin");
+        std::fs::create_dir_all(&node_dir).expect("node dir");
+        let node = node_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+        std::fs::write(&node, "").expect("node stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let resolved = resolve_pi_command_with(Some(&bundle), None);
+        let path = pi_command_of(&resolved)
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy() == "PATH")
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+            .expect("PATH carries the bundled node dir");
+        assert_eq!(
+            std::env::split_paths(&path).next().as_deref(),
+            Some(node_dir.as_path())
+        );
+    }
+
     #[test]
     fn a_pi_outside_path_gets_its_own_directory_first() {
         // The nvm/volta/asdf case: pi is found by its shim directory, and the
@@ -1204,7 +1457,7 @@ mod tests {
         let program = dir.path().join(if cfg!(windows) { "pi.cmd" } else { "pi" });
         std::fs::write(&program, "").expect("write candidate");
 
-        let path = pi_command(&program)
+        let path = pi_command_of(&PiCommand::system(&program))
             .get_envs()
             .find(|(key, _)| key.to_string_lossy() == "PATH")
             .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))

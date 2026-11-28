@@ -2850,11 +2850,11 @@ impl PidoApp {
             pump.cancel();
         }
         let probe = pi_rpc::client::probe_pi_install(None);
-        let Some(program) = probe.program().map(std::path::Path::to_path_buf) else {
+        let Some(command) = probe.command().cloned() else {
             self.settings_error("pi is not installed or not runnable".to_string(), cx);
             return;
         };
-        match pi_rpc::login::spawn_pi_login(&program, &provider) {
+        match pi_rpc::login::spawn_pi_login(&command, &provider) {
             Ok(pump) => {
                 let pump = std::sync::Arc::new(pump);
                 self.oauth_login = Some(OauthLogin {
@@ -3143,18 +3143,36 @@ impl PidoApp {
     /// happens there; pido never touches the credentials themselves.
     pub fn login_provider(&mut self, provider: String, cx: &mut Context<Self>) {
         // Resolve pi the way the session spawner does — desktop launches
-        // often miss the installer's PATH entries.
+        // often miss the installer's PATH entries, and the bundled pi needs
+        // its node + entry script spelled out.
         let probe = pi_rpc::client::probe_pi_install(None);
-        let program = probe
-            .program()
-            .map(|program| program.display().to_string())
-            .unwrap_or_else(|| "pi".to_string());
-        let quoted = if cfg!(windows) {
-            format!("& '{program}'")
+        let pi = probe
+            .command()
+            .cloned()
+            .unwrap_or_else(|| pi_rpc::client::PiCommand::system("pi"));
+        let program = pi.program.display().to_string();
+        let head = if pi.args.is_empty() {
+            // A single executable: quote it for PowerShell and POSIX shells.
+            if cfg!(windows) {
+                format!("& '{program}'")
+            } else {
+                format!("'{program}'")
+            }
         } else {
-            format!("'{program}'")
+            // The bundled form runs through node with the entry script as
+            // its first argument; quote both.
+            let script = pi
+                .args
+                .first()
+                .map(|entry| format!("'{entry}'"))
+                .unwrap_or_default();
+            if cfg!(windows) {
+                format!("& '{program}' {script}")
+            } else {
+                format!("'{program}' {script}")
+            }
         };
-        let command = format!("{quoted} auth login {provider}\r\n");
+        let command = format!("{head} auth login {provider}\r\n");
         self.right_open = true;
         self.right_tab = RightTab::Terminal;
         self.ensure_terminal(cx);

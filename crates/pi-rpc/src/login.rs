@@ -16,11 +16,12 @@
 //! card's answer line and cancel button.
 
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::WindowSize;
+
+use crate::client::PiCommand;
 use alacritty_terminal::tty::{self, EventedPty, EventedReadWrite, Options, Pty, Shell};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 
@@ -102,41 +103,76 @@ impl LoginPump {
 }
 
 /// Spawn `pi auth login <provider>` in a headless PTY and start pumping its
-/// output into the returned handle. Windows routes through `cmd /C` because
-/// npm installs pi as a `.cmd` shim, which CreateProcess cannot exec alone.
-pub fn spawn_pi_login(program: &Path, provider: &str) -> Result<LoginPump, String> {
+/// output into the returned handle. The resolved [`PiCommand`] is used
+/// verbatim — the bundled form (`node <cli.js>`) is a real executable on
+/// every platform, and the user-installed Windows shim still goes through
+/// `cmd /C` because `CreateProcess` cannot exec a `.cmd` alone.
+pub fn spawn_pi_login(command: &PiCommand, provider: &str) -> Result<LoginPump, String> {
     let provider = provider.trim();
     if provider.is_empty() || provider.contains(char::is_whitespace) {
         return Err("invalid provider id".to_string());
     }
-    #[cfg(windows)]
-    let (shell_program, shell_args) = (
-        "cmd.exe".to_string(),
-        vec![
-            "/C".to_string(),
-            program.display().to_string(),
-            "auth".to_string(),
-            "login".to_string(),
-            provider.to_string(),
-        ],
-    );
-    #[cfg(not(windows))]
-    let (shell_program, shell_args) = (
-        program.display().to_string(),
-        vec![
-            "auth".to_string(),
-            "login".to_string(),
-            provider.to_string(),
-        ],
-    );
+    let is_windows_shim = cfg!(windows)
+        && matches!(
+            command.program.extension().and_then(|ext| ext.to_str()),
+            Some("cmd") | Some("bat")
+        );
+    let (shell_program, shell_args) = if is_windows_shim {
+        (
+            "cmd.exe".to_string(),
+            [
+                Some("/C".to_string()),
+                Some(command.program.display().to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(command.args.iter().cloned())
+            .chain([
+                "auth".to_string(),
+                "login".to_string(),
+                provider.to_string(),
+            ])
+            .collect::<Vec<_>>(),
+        )
+    } else {
+        (
+            command.program.display().to_string(),
+            command
+                .args
+                .iter()
+                .cloned()
+                .chain([
+                    "auth".to_string(),
+                    "login".to_string(),
+                    provider.to_string(),
+                ])
+                .collect::<Vec<_>>(),
+        )
+    };
 
-    // pi.cmd needs node: put pi's directory on PATH like the session spawner
-    // does; both PTY backends merge this map over the inherited environment.
+    // A pi resolved outside `PATH` needs its own `node`/runtime directory:
+    // prepend the program's parent (and for the bundle form, the cli.js's
+    // directory too) like the session spawner does; both PTY backends merge
+    // this map over the inherited environment.
     let mut env = std::collections::HashMap::new();
-    if let Some(dir) = program.parent().filter(|dir| !dir.as_os_str().is_empty())
-        && let Ok(path) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
+    let mut dirs = Vec::new();
+    if let Some(dir) = command
+        .program
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Some(entry) = command.args.first()
+        && let Some(dir) = std::path::Path::new(entry).parent()
+        && !dir.as_os_str().is_empty()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if !dirs.is_empty()
+        && let Ok(path) = std::env::join_paths(dirs.into_iter().chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
         && let Some(path) = path.to_str()
     {
         env.insert("PATH".to_string(), path.to_string());

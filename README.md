@@ -59,17 +59,22 @@ A native desktop client for the [Pi coding agent](https://github.com/earendil-wo
 
 ## 前置条件 / Prerequisites
 
-- **pi CLI**(0.85+):`powershell -c "irm https://pi.dev/install.ps1 | iex"`(Windows)或 `curl -fsSL https://pi.dev/install.sh | sh`(macOS/Linux),需要 Node.js 22.19+
-- **认证**:在终端运行 `pi`,执行 `/login`(或 `pi auth login <provider>`)。pido 不经手凭据,pi 自己读取 `~/.pi/agent/auth.json`
-- **Linux/macOS 从桌面图标或 AppImage 启动时**:桌面会话不继承终端里的 `PATH`,而安装器通常把 `pi` 写进 `~/.pi/agent/bin`、`~/.local/bin` 这类只在 shell 里可见的目录。pido 会先查 `PATH`,再查这些常见目录;仍找不到,或报「pi 存在但无法运行」(多半是 `node` 不在桌面会话的 `PATH` 里),可用 `PIDO_PI_PATH=/完整路径/pi` 启动 pido 指定可执行文件
+- **pi CLI:AppImage 已内置,无需安装**。发行包自带 pi(自包含 bundle)与 node 运行时,开箱即用;内置 pi 的版本随 pido 发版更新。想用自己安装的 pi(从源码构建,或想跑更新版本)时,把解析优先级让给它:`PIDO_PI_PATH=/完整路径/pi`
+- **认证**(可选,用前登录一次):在 pido 内置终端里跑 `pi auth login <provider>`,或模型设置页点「登录」(自动开浏览器)。pido 不经手凭据,pi 自己读取 `~/.pi/agent/auth.json`
+- **从源码构建时**:需要本机已装 pi CLI(`irm https://pi.dev/install.ps1 | iex` / `curl -fsSL https://pi.dev/install.sh | sh`,需 Node.js 22.19+)。桌面启动找不到 pi 时 pido 会查 `PATH` 与常见安装目录;`PIDO_PI_PATH=/完整路径/pi` 可显式指定
 - **Rust 1.98+**(仅构建时需要)
 
-English: a desktop launch (a `.desktop` entry or the AppImage) does not inherit
-your terminal's `PATH`, and pi's installer writes to directories like
-`~/.pi/agent/bin` or `~/.local/bin` that only a shell sees. pido searches
-`PATH` and then those well-known directories; if pi is still not found, or the
-banner says it is installed but will not run (usually a `node` the session
-cannot see), start pido with `PIDO_PI_PATH=/full/path/to/pi`.
+English: the AppImage ships pi (its self-contained bundle) and a node
+runtime — no install needed, and the bundled pi updates with pido
+releases. To use your own pi instead (source builds, or a newer
+version), point `PIDO_PI_PATH=/full/path/to/pi` at it; that always
+wins. When building from source you need a local pi CLI
+(`irm https://pi.dev/install.ps1 | iex` / `curl -fsSL https://pi.dev/install.sh | sh`,
+which wants Node.js 22.19+); a desktop launch that cannot find pi falls
+back to the well-known install directories, and `PIDO_PI_PATH` names it
+explicitly. Sign in once via the built-in terminal (`pi auth login`) or
+the models settings page — pido never touches credentials; pi reads
+`~/.pi/agent/auth.json` itself.
 
 ## 下载 / Download
 
