@@ -1,3 +1,10 @@
+// Release builds are the Windows GUI subsystem: a console-subsystem exe
+// pops a stray console window when launched from a shortcut. Debug keeps
+// the console so env_logger output stays visible under `cargo run`.
+// Children spawned here (pi/node, probes) already pass CREATE_NO_WINDOW;
+// the terminal tab runs on a ConPTY, so none of them grow a window either.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! pido: a desktop client for the Pi coding agent, built with GPUI and Ely.
 
 mod brand;
