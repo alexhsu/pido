@@ -1,0 +1,438 @@
+use std::rc::Rc;
+
+use gpui::{
+    App, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    RenderOnce, SharedString, Styled, Subscription, Window, div, prelude::*,
+};
+
+use super::{
+    Choice, Input, InputEvent, TextInput,
+    options::{OnValue, Pick, Popup, step},
+    select::{Picker, measure_anchor},
+    text::{Down, Enter, Up},
+};
+use crate::{
+    primitives::{Icon, IconName},
+    theme::{ActiveTheme, ControlSize, IconSize},
+};
+
+/// Rows whose label or note holds `query`, ignoring case. All rows for an empty query.
+pub(crate) fn matching(choices: &[Choice], query: &str) -> Vec<Choice> {
+    let query = query.trim().to_lowercase();
+    let holds = |text: &SharedString| text.to_lowercase().contains(&query);
+    choices
+        .iter()
+        .filter(|choice| holds(&choice.label) || choice.note.as_ref().is_some_and(holds))
+        .cloned()
+        .collect()
+}
+
+/// The value a step lands on from `text`, up for 1 and down for -1.
+type Stepping = Rc<dyn Fn(&str, i8) -> Option<SharedString>>;
+
+/// A step the field takes, up for 1 and down for -1.
+type Step = Rc<dyn Fn(i8, &mut Window, &mut App)>;
+
+/// Runs as the list opens.
+type OnOpen = Rc<dyn Fn(&mut App)>;
+
+/// What a combobox restores on blur, and whether Escape closed it.
+struct Typing {
+    restore: Option<SharedString>,
+    dismissed: bool,
+    last: String,
+    shown: Option<Option<SharedString>>,
+    /// Focused and not dismissed: the list would show any rows.
+    asked: bool,
+    _blur: Subscription,
+}
+
+/// A text field that filters a list as you type. Enter or a click picks a row.
+///
+/// ```
+/// use ely_core::forms::{Choice, Combobox, TextInput};
+/// use gpui::{App, AppContext, Window};
+///
+/// fn fruit(window: &mut Window, cx: &mut App) -> Combobox {
+///     let state = cx.new(|cx| TextInput::new(window, cx));
+///     Combobox::new("fruit", &state, [Choice::new("apple", "Apple"), Choice::new("pear", "Pear")])
+///         .selected("pear")
+/// }
+/// ```
+#[derive(IntoElement)]
+pub struct Combobox {
+    id: ElementId,
+    state: Entity<TextInput>,
+    choices: Vec<Choice>,
+    selected: Option<SharedString>,
+    free: bool,
+    size: ControlSize,
+    on_change: Option<OnValue>,
+    steps: Option<Stepping>,
+    on_open: Option<OnOpen>,
+}
+
+impl Combobox {
+    /// A field under `id` that types into `state` and suggests `choices`.
+    pub fn new(
+        id: impl Into<ElementId>,
+        state: &Entity<TextInput>,
+        choices: impl IntoIterator<Item = Choice>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            state: state.clone(),
+            choices: choices.into_iter().collect(),
+            selected: None,
+            free: false,
+            size: ControlSize::default(),
+            on_change: None,
+            steps: None,
+            on_open: None,
+        }
+    }
+
+    /// The value chosen.
+    pub fn selected(mut self, value: impl Into<SharedString>) -> Self {
+        self.selected = Some(value.into());
+        self
+    }
+
+    /// Keeps any text; the list only completes it, as an autocomplete does.
+    pub fn free(mut self) -> Self {
+        self.free = true;
+        self
+    }
+
+    /// Its height and text size.
+    pub fn size(mut self, size: ControlSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Up and down arrows step the value: `next` turns the text and a direction (1 up, -1
+    /// down) into the new value, which `on_change` gets as a pick does. While the list is
+    /// closed, the Up and Down keys step too. `None` leaves the field as it is.
+    ///
+    /// ```
+    /// use ely_core::forms::{Choice, Combobox, TextInput};
+    /// use gpui::{App, AppContext, SharedString, Window};
+    ///
+    /// fn size(window: &mut Window, cx: &mut App) -> Combobox {
+    ///     let state = cx.new(|cx| TextInput::new(window, cx));
+    ///     let sizes = ["10", "11", "12"].map(|size| Choice::new(size, size));
+    ///     Combobox::new("size", &state, sizes).free().steps(|text, by| {
+    ///         let size = text.trim().parse::<i32>().ok()? + i32::from(by);
+    ///         Some(SharedString::from(size.to_string()))
+    ///     })
+    /// }
+    /// ```
+    pub fn steps(mut self, next: impl Fn(&str, i8) -> Option<SharedString> + 'static) -> Self {
+        self.steps = Some(Rc::new(next));
+        self
+    }
+
+    /// Runs each time the list is asked to open: on focus, on Down after Escape, on typing
+    /// after it, even when no choice matches yet. An owner whose choices go stale reads them
+    /// again here.
+    pub fn on_open(mut self, handler: impl Fn(&mut App) + 'static) -> Self {
+        self.on_open = Some(Rc::new(handler));
+        self
+    }
+
+    /// Runs with the value of a picked row.
+    pub fn on_change(
+        mut self,
+        handler: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_change = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Combobox {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let input = self.state.clone();
+        let typing = window.use_keyed_state(
+            (self.id.clone(), "typing"),
+            cx,
+            |window, cx: &mut Context<Typing>| {
+                let blur = cx.subscribe_in(&input, window, |typing, input, event, _, cx| {
+                    if *event != InputEvent::Blur {
+                        return;
+                    }
+                    typing.dismissed = false;
+                    if let Some(label) = typing.restore.clone()
+                        && input.read(cx).text() != label.as_ref()
+                    {
+                        log::info!("combobox: kept {label:?}");
+                        input.update(cx, |input, cx| input.set_text(label, cx));
+                    }
+                });
+                Typing {
+                    restore: None,
+                    dismissed: false,
+                    last: String::new(),
+                    shown: None,
+                    asked: false,
+                    _blur: blur,
+                }
+            },
+        );
+        let picker =
+            window.use_keyed_state((self.id.clone(), "picker"), cx, |_, _| Picker::default());
+        let label = self
+            .selected
+            .as_ref()
+            .and_then(|value| self.choices.iter().find(|choice| choice.value == *value))
+            .map(|choice| choice.label.clone());
+        let focused = self.state.read(cx).focus().is_focused(window);
+        if typing.read(cx).shown.as_ref() != Some(&self.selected) {
+            typing.update(cx, |typing, _| typing.shown = Some(self.selected.clone()));
+            let wanted = match (&label, self.free) {
+                (Some(label), _) => Some(label.clone()),
+                (None, false) => Some(SharedString::default()),
+                (None, true) => None,
+            };
+            if let Some(label) = wanted
+                && !focused
+                && self.state.read(cx).text() != label.as_ref()
+            {
+                log::info!("combobox {:?}: shows {label:?}", self.id);
+                self.state.update(cx, |input, cx| input.set_text(label, cx));
+            }
+        }
+        let text = self.state.read(cx).text().to_string();
+        let restore = (!self.free).then(|| label.clone().unwrap_or_default());
+        typing.update(cx, |typing, _| {
+            typing.restore = restore;
+            if typing.last != text {
+                typing.last = text.clone();
+                typing.dismissed = false;
+            }
+        });
+        let query = if label.as_ref().is_some_and(|label| label.as_ref() == text) {
+            ""
+        } else {
+            text.as_str()
+        };
+        let rows = Rc::new(matching(&self.choices, query));
+        let asked = focused && !typing.read(cx).dismissed;
+        // Asked with no rows too: fresh choices may match.
+        if asked != typing.read(cx).asked {
+            typing.update(cx, |typing, _| typing.asked = asked);
+            if let Some(on_open) = self.on_open.clone().filter(|_| asked) {
+                cx.defer(move |cx| on_open(cx));
+            }
+        }
+        let open = asked && !rows.is_empty();
+        if open != picker.read(cx).open {
+            let chosen = self.selected.as_ref().and_then(|value| {
+                rows.iter()
+                    .position(|row| !row.disabled && row.value == *value)
+            });
+            picker.update(cx, |picker, _| {
+                picker.open = open;
+                if let Some(at) = chosen.filter(|_| open) {
+                    picker.highlighted = at;
+                }
+            });
+        }
+        let kept = picker.read(cx).highlighted;
+        let highlighted = if rows.get(kept).is_some_and(|row| !row.disabled) {
+            kept
+        } else {
+            step(&rows, rows.len().saturating_sub(1), 1)
+        };
+        let (anchor, scroll) = (picker.read(cx).anchor, picker.read(cx).scroll.clone());
+        let reveal = Picker::reveal(&picker, open, highlighted, cx);
+        let stepping = self.steps.map(|next| {
+            let (id, state, typing, on_change) = (
+                self.id.clone(),
+                self.state.clone(),
+                typing.clone(),
+                self.on_change.clone(),
+            );
+            Rc::new(move |by: i8, window: &mut Window, cx: &mut App| {
+                let Some(value) = next(state.read(cx).text(), by) else {
+                    log::info!("combobox {id:?}: no value to step from");
+                    return;
+                };
+                log::info!("combobox {id:?}: stepped to {value}");
+                state.update(cx, |input, cx| input.set_text(value.clone(), cx));
+                typing.update(cx, |typing, cx| {
+                    typing.last = value.to_string();
+                    typing.dismissed = true;
+                    cx.notify();
+                });
+                if let Some(on_change) = &on_change {
+                    on_change(&value, window, cx);
+                }
+            }) as Step
+        });
+        let pick: Pick = {
+            let (id, rows, state, typing, on_change) = (
+                self.id.clone(),
+                rows.clone(),
+                self.state.clone(),
+                typing.clone(),
+                self.on_change,
+            );
+            Rc::new(move |ix, window, cx| {
+                let choice = rows[ix].clone();
+                if choice.disabled {
+                    return;
+                }
+                log::info!("combobox {id:?}: {}", choice.value);
+                state.update(cx, |input, cx| input.set_text(choice.label.clone(), cx));
+                typing.update(cx, |typing, cx| {
+                    typing.last = choice.label.to_string();
+                    typing.dismissed = true;
+                    cx.notify();
+                });
+                if let Some(on_change) = &on_change {
+                    on_change(&choice.value, window, cx);
+                }
+            })
+        };
+        let chosen: Vec<SharedString> = self.selected.iter().cloned().collect();
+        let subtle = cx.theme().colors.fg_subtle;
+        let (up, down, enter, escape) = (
+            (picker.clone(), rows.clone(), stepping.clone()),
+            (
+                picker.clone(),
+                rows.clone(),
+                typing.clone(),
+                stepping.clone(),
+            ),
+            pick.clone(),
+            typing.clone(),
+        );
+        let suffix = match &stepping {
+            Some(stepping) => stepper(&self.id, stepping, cx),
+            None => Icon::new(IconName::ChevronsUpDown)
+                .size(IconSize::Xs)
+                .color(subtle)
+                .into_any_element(),
+        };
+        div()
+            .id(self.id.clone())
+            .relative()
+            .capture_action(move |_: &Up, window, cx| {
+                if open {
+                    cx.stop_propagation();
+                    let at = step(&up.1, highlighted, -1);
+                    Picker::show(&up.0, true, at, cx);
+                } else if let Some(stepping) = &up.2 {
+                    cx.stop_propagation();
+                    stepping(1, window, cx);
+                }
+            })
+            .capture_action(move |_: &Down, window, cx| {
+                let (picker, rows, typing, stepping) = &down;
+                if open {
+                    cx.stop_propagation();
+                    Picker::show(picker, true, step(rows, highlighted, 1), cx);
+                } else if let Some(stepping) = stepping {
+                    cx.stop_propagation();
+                    stepping(-1, window, cx);
+                } else if typing.read(cx).dismissed {
+                    cx.stop_propagation();
+                    typing.update(cx, |typing, cx| {
+                        typing.dismissed = false;
+                        cx.notify();
+                    });
+                }
+            })
+            .capture_action(move |_: &Enter, window, cx| {
+                if open {
+                    cx.stop_propagation();
+                    enter(highlighted, window, cx);
+                }
+            })
+            .on_key_down(move |event, _, cx| {
+                if open && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    escape.update(cx, |typing, cx| {
+                        typing.dismissed = true;
+                        cx.notify();
+                    });
+                }
+            })
+            .child(Input::new(&self.state).size(self.size).suffix(suffix))
+            .child(measure_anchor(picker))
+            .when(open, |field| {
+                field.child(
+                    Popup {
+                        id: (self.id, "list").into(),
+                        anchor,
+                        rows: &rows,
+                        highlighted: Some(highlighted),
+                        checked: Some(&chosen),
+                        pick,
+                        dismiss: None,
+                        scroll: Some(&scroll),
+                        reveal,
+                    }
+                    .render(window, cx),
+                )
+            })
+    }
+}
+
+/// The up and down halves beside the text, as `NumberInput` draws them.
+fn stepper(id: &ElementId, stepping: &Step, cx: &App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let colors = &theme.colors;
+    let half = |name: &'static str, icon: IconName, by: i8| {
+        let stepping = stepping.clone();
+        div()
+            .id((id.clone(), name))
+            .debug_selector(move || format!("combobox-step-{name}"))
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .w(theme.icon_size(IconSize::Lg))
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.hover))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(move |_, window, cx| stepping(by, window, cx))
+            .child(Icon::new(icon).size(IconSize::Xs).color(colors.fg_muted))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .h_full()
+        .border_l_1()
+        .border_color(colors.border)
+        .child(half("up", IconName::ChevronUp, 1))
+        .child(half("down", IconName::ChevronDown, -1))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Choice, matching};
+
+    #[test]
+    fn matching_ignores_case_and_keeps_order() {
+        let rows = [
+            Choice::new("ber", "Berlin"),
+            Choice::new("lis", "Lisbon"),
+            Choice::new("oslo", "Oslo").note("NO"),
+        ];
+        let labels = |query| {
+            matching(&rows, query)
+                .into_iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("LI"), ["Berlin", "Lisbon"]);
+        assert_eq!(labels(""), ["Berlin", "Lisbon", "Oslo"]);
+        assert!(labels("xyz").is_empty());
+        assert_eq!(labels("no"), ["Oslo"]);
+    }
+}
+
+crate::capable!(Combobox: size, change(&SharedString));
