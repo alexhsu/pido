@@ -62,7 +62,7 @@ A native desktop client for the [Pi coding agent](https://github.com/earendil-wo
 - **pi CLI:AppImage 已内置,无需安装**。发行包自带 pi(自包含 bundle)与 node 运行时,开箱即用;内置 pi 的版本随 pido 发版更新。想用自己安装的 pi(从源码构建,或想跑更新版本)时,把解析优先级让给它:`PIDO_PI_PATH=/完整路径/pi`
 - **认证**(可选,用前登录一次):在 pido 内置终端里跑 `pi auth login <provider>`,或模型设置页点「登录」(自动开浏览器)。pido 不经手凭据,pi 自己读取 `~/.pi/agent/auth.json`
 - **从源码构建时**:需要本机已装 pi CLI(`irm https://pi.dev/install.ps1 | iex` / `curl -fsSL https://pi.dev/install.sh | sh`,需 Node.js 22.19+)。桌面启动找不到 pi 时 pido 会查 `PATH` 与常见安装目录;`PIDO_PI_PATH=/完整路径/pi` 可显式指定
-- **Rust 1.98+**(仅构建时需要)
+- **Rust 1.100+**(仅构建时需要)
 
 English: the AppImage ships pi (its self-contained bundle) and a node
 runtime — no install needed, and the bundled pi updates with pido
@@ -150,7 +150,7 @@ PI_SMOKE_PROMPT="hi" cargo run -p pi-rpc --example real_pi -- /tmp   # 完整流
 
 MVP(核心聊天客户端)已完成,扩展 UI 原生对话框(权限审批类扩展)、队列可视化、会话重命名、改动审查(右侧栏 diff)、内置终端、会话分支树、多会话并行(每会话独立 pi 进程)均已支持。checkpoint 回溯仍不可行(pi 的 RPC 无法移动 leaf)。
 
-依赖固定:`ely-gpui-component` 锁定 rev `e0f355a`,`gpui-pre =0.3.11`;升级视为显式变更。
+依赖固定:`ely-gpui-component` 锁定 rev `5bd1d999`(本地 vendor 副本带代码块划词补丁,见 docs/patches),`gpui-pre =0.3.15`(Rust ≥1.100),并按上游 CHANGELOG 照搬其 vendor 补丁(gpui-pre/gpui-pre-windows/pulldown-cmark);升级视为显式变更。
 
 多会话并行已落地为「侧栏即任务管理器」:不设 tab 栏,切走的会话在后台继续跑,列表行带运行中 spinner 与未读点。早期 tab 栏方案的设计文档见 [docs/multi-tab.md](docs/multi-tab.md)(已被否,留作决策记录)。Parallel sessions shipped as a sidebar-driven slot model; the earlier tab-strip design doc is kept as a decision record.
 

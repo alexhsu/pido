@@ -4,15 +4,15 @@ members = ["crates/pi-rpc", "crates/pido"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
 pi-rpc = { path = "crates/pi-rpc" }
 # Ely GPUI Components, pinned to a reviewed rev (see README for upgrade notes).
-ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components", rev = "e0f355ac1a669c24336244bcaa8131f7f0e4f1b5" }
-gpui = { package = "gpui-pre", version = "=0.3.11", default-features = false }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.11" }
+ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components", rev = "5bd1d9994ddcb9da2c800cf4b343dbf2834c1d00" }
+gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15" }
 anyhow = "1"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }

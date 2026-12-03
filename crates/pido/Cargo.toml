@@ -33,4 +33,4 @@ env_logger.workspace = true
 
 # Linux needs the wayland and x11 backends enabled explicitly.
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.11", features = ["wayland", "x11"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["wayland", "x11"] }
