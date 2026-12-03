@@ -11,3 +11,4 @@ mark-preview.png
 svg-*.png
 cairo-*.png
 *-compare.png
+/vendor

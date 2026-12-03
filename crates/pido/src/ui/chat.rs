@@ -642,10 +642,13 @@ fn render_item(
                         })
                         // Fenced code goes to Ely's CodeBlock, which carries its
                         // own copy button, highlight colors and folding — the
-                        // prose renderer's plain block has none of those.
-                        .code(move |id, language, code| {
+                        // prose renderer's plain block has none of those. The
+                        // seat hands the block into the pointer selection, so a
+                        // drag over code colors and copies it like prose.
+                        .selectable_code(move |id, language, code, select| {
                             ely_gpui_component::chat::CodeBlock::new(id, code)
                                 .when_some(language, |block, language| block.language(language))
+                                .select(select.clone())
                                 .into_any_element()
                         })
                         .into_any_element()

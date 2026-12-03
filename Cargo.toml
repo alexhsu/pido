@@ -2,6 +2,21 @@
 resolver = "3"
 members = ["crates/pi-rpc", "crates/pido"]
 
+# The code-block selection patch, carried on vendor/ely's
+# code-block-selection branch (rebased onto the pinned ely rev); see
+# docs/patches/ely-codeblock-selection.patch and drop this section once it
+# lands upstream.
+[patch."https://github.com/ELY-Open-Source/Ely-GPUI-Components"]
+ely-gpui-component = { path = "vendor/ely" }
+
+# Ely carries fixes to gpui itself (the Windows pointer-exit event, the
+# raise layer's hit order) and to pulldown-cmark; a downstream app applies
+# the same patches, as ely's CHANGELOG notes.
+[patch.crates-io]
+gpui-pre = { path = "vendor/ely/vendor/gpui-pre" }
+gpui-pre-windows = { path = "vendor/ely/vendor/gpui-pre-windows" }
+pulldown-cmark = { path = "vendor/ely/vendor/pulldown-cmark" }
+
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
