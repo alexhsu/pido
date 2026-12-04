@@ -401,12 +401,6 @@ const NODE_MANAGER_ROOTS: &[&str] = &[
     ".fnm/node-versions",
 ];
 
-/// The `pi` of the newest Node release under `home`, if any is installed.
-#[cfg(not(windows))]
-fn find_in_node_managers(home: &Path) -> Option<PathBuf> {
-    scan_node_managers(home).into_iter().next()
-}
-
 /// The `pi` of every Node release under `home`, newest release first.
 #[cfg(not(windows))]
 fn scan_node_managers(home: &Path) -> Vec<PathBuf> {
@@ -1354,7 +1348,7 @@ mod tests {
     fn a_working_pi_reports_its_version() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = script(dir.path(), "pi", "#!/bin/sh\necho 0.99.0\n", 0o755);
-        match probe_pi_install(Some(&path)) {
+        match probe_pi_install(Some(&path), &PiSelection::Bundled) {
             PiProbe::Ready { version, .. } => assert_eq!(version, "0.99.0"),
             other => panic!("expected Ready, got {other:?}"),
         }
@@ -1372,7 +1366,7 @@ mod tests {
             "#!/bin/sh\necho 'env: node: No such file or directory' >&2\nexit 127\n",
             0o755,
         );
-        match probe_pi_install(Some(&path)) {
+        match probe_pi_install(Some(&path), &PiSelection::Bundled) {
             PiProbe::Broken { status, detail, .. } => {
                 assert!(status.contains("127"), "status was {status}");
                 assert!(detail.contains("node"), "detail was {detail}");
@@ -1389,7 +1383,10 @@ mod tests {
         let path = script(dir.path(), "pi", "#!/bin/sh\nexit 0\n", 0o644);
         assert!(!is_runnable(&path), "0664 is not executable");
         assert!(
-            matches!(probe_pi_install(Some(&path)), PiProbe::Broken { .. }),
+            matches!(
+                probe_pi_install(Some(&path), &PiSelection::Bundled),
+                PiProbe::Broken { .. }
+            ),
             "an unreadable install must not read as absent"
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1452,9 +1449,9 @@ mod tests {
             std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
         assert_eq!(
-            find_in_node_managers(home.path()),
-            Some(new.join("pi")),
-            "the newest Node release wins"
+            scan_node_managers(home.path()),
+            vec![new.join("pi"), old.join("pi")],
+            "newest Node release first"
         );
     }
 
