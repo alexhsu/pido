@@ -36,6 +36,9 @@ crossbeam-channel = "0.5"
 dirs = "6"
 log = "0.4"
 env_logger = "0.11"
+# Local-time rendering for message stamps: gpui already pulls chrono into
+# the tree, so this adds no new vendor. Only the clock is needed.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # The app's first network dependency: release checks and the AppImage
 # download. rustls-backed (no OpenSSL to vendor), synchronous — callers run
 # it on the background executor.

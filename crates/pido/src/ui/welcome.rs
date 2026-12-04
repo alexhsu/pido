@@ -279,8 +279,16 @@ fn render_environment(
             theme.colors.success_subtle,
             theme.colors.success,
             format!(
-                "pi {} · {}",
+                "pi {} · {} · {}",
                 s.environment.pi_version.as_deref().unwrap_or_default(),
+                i18n::t(
+                    cx,
+                    if s.environment.pi_bundled {
+                        "pi_env_bundled"
+                    } else {
+                        "pi_env_installed"
+                    }
+                ),
                 s.environment.ready_providers.join(", ")
             )
             .into(),

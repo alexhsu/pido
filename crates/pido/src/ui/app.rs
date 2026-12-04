@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::i18n;
 use crate::state::{AppState, Conn, PaletteAction, PaletteItem, PaletteKind, TranscriptItem};
-use crate::ui::{chat, composer, settings, sidebar, welcome};
+use crate::ui::{chat, composer, navstrip, settings, sidebar, welcome};
 
 actions!(
     pido,
@@ -175,6 +175,11 @@ pub struct PidoApp {
     /// without this the composer behind the scrim keeps the focus and typing
     /// lands in the chat draft.
     pub settings_focus: FocusHandle,
+    /// pi installations found on this machine, for the settings picker's
+    /// installed-pi segments. Rescanned each time the window opens.
+    pub pi_installs: Vec<settings::PiInstallInfo>,
+    /// Whether that scan is in flight (version probes take a moment).
+    pub pi_scan_running: bool,
     /// The add-extension row's field; created when the window opens,
     /// dropped when it closes.
     pub settings_ext_input: Option<gpui::Entity<TextInput>>,
@@ -258,6 +263,15 @@ pub struct PaletteState {
 pub struct TranscriptScroll {
     pub away: bool,
     pub fresh: usize,
+    /// The nav strip's painted geometry, published by its canvas prepaint
+    /// each frame; the strip's mouse handlers and the hover preview read it.
+    pub nav: Option<navstrip::PaintedNav>,
+    /// Which drawn nav tick the pointer is over, if any.
+    pub nav_hover: Option<usize>,
+    /// The nav ticks' current eased widths (the hover grow animation).
+    pub nav_widths: Vec<f32>,
+    /// When the widths were last stepped, for frame-rate-independent easing.
+    pub nav_anim_last: Option<std::time::Instant>,
 }
 
 /// The add-provider picker (图2): closed by default; `list` shows the
@@ -358,6 +372,8 @@ impl PidoApp {
             settings_open: None,
             settings_snapshot: None,
             settings_focus: cx.focus_handle(),
+            pi_installs: Vec::new(),
+            pi_scan_running: false,
             settings_ext_input: None,
             ext_add_scope: pi_rpc::resources::Scope::User,
             confirm_logout: None,
@@ -1266,52 +1282,69 @@ impl Render for PidoApp {
             self.slot_mut().composer_focused = false;
         }
 
-        let main: gpui::AnyElement =
-            if live {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(chat::render_header(&state, &cx.entity(), cx)),
-                    )
-                    .child(div().flex_1().min_h_0().overflow_hidden().child(
-                        chat::render_transcript(&state, &cx.entity(), self, window, cx),
-                    ))
-                    .child(
-                        // The composer sits in the same centered column as the
-                        // transcript, so the field lines up with the messages.
-                        div()
-                            .flex_none()
-                            .w_full()
-                            .flex()
-                            .justify_center()
-                            .px_4()
-                            .pt_2()
-                            .pb_2()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(column)
-                                    .min_w_0()
-                                    .child(composer::render(&state, self, cx)),
-                            ),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .min_h_0()
-                    .child(welcome::render(&state, self, window, cx))
-                    .into_any_element()
-            };
+        let main: gpui::AnyElement = if live {
+            // The nav strip sits between the sidebar and the transcript:
+            // one tick per user prompt, drawn as a compact ruler at the
+            // pane's vertical middle. The hover preview is this container's
+            // last child so it paints over the transcript.
+            let strip = navstrip::render(&state, &cx.entity(), self, cx);
+            let preview = navstrip::render_preview(&state, self, cx);
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .relative()
+                .children(strip)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_none().child(chat::render_header(
+                            &state,
+                            &cx.entity(),
+                            cx,
+                        )))
+                        .child(div().flex_1().min_h_0().overflow_hidden().child(
+                            chat::render_transcript(&state, &cx.entity(), self, window, cx),
+                        ))
+                        .child(
+                            // The composer sits in the same centered column as the
+                            // transcript, so the field lines up with the messages.
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .px_4()
+                                .pt_2()
+                                .pb_2()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(column)
+                                        .min_w_0()
+                                        .child(composer::render(&state, self, cx)),
+                                ),
+                        ),
+                )
+                .children(preview)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .child(welcome::render(&state, self, window, cx))
+                .into_any_element()
+        };
 
         // Extension and rename dialogs ride at the root, above every pane;
         // the remove-project confirmation joins them, then the settings
@@ -1759,6 +1792,26 @@ impl PidoApp {
             // lands on a garbage offset.
             list.remeasure();
             list.scroll_to_reveal_item(pos);
+        }
+        cx.notify();
+    }
+
+    /// Jump the transcript so the prompt at transcript index `ix` sits at
+    /// the viewport's top row — a nav-strip pick. Prompts never fold, so
+    /// the row is always in the visible list.
+    pub fn jump_to_anchor(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let visible = self.slot().state.read(cx).visible_rows();
+        let Some(pos) = visible.iter().position(|&row| row == ix) else {
+            return;
+        };
+        if let Some(list) = &self.slot().transcript_list {
+            // Unpainted rows carry estimated heights; remeasure first or the
+            // jump lands on a garbage offset (the find-jump lesson).
+            list.remeasure();
+            list.scroll_to(gpui::ListOffset {
+                item_ix: pos,
+                offset_in_item: gpui::px(0.),
+            });
         }
         cx.notify();
     }
@@ -2469,10 +2522,65 @@ impl PidoApp {
         self.models_picker = ModelsPicker::Closed;
         self.settings_snapshot = Some(snapshot);
         self.settings_open = Some(page);
+        // Find the machine's pi installations for the picker; the segments
+        // fill in when the version probes answer.
+        self.scan_pi_installs(cx);
         // Take the keyboard: otherwise the composer behind the scrim keeps it
         // and typing (or Enter) lands in the chat draft.
         window.focus(&self.settings_focus, cx);
         cx.notify();
+    }
+
+    /// Scan the machine for pi installations and probe each one's version,
+    /// so the settings picker can label them. Background work: the result
+    /// lands in `pi_installs` when it is ready.
+    fn scan_pi_installs(&mut self, cx: &mut Context<Self>) {
+        self.pi_scan_running = true;
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    pi_rpc::client::scan_pi_installs()
+                        .into_iter()
+                        .map(|install| {
+                            let command =
+                                pi_rpc::client::PiCommand::system(install.path.clone());
+                            settings::PiInstallInfo {
+                                path: install.path.display().to_string(),
+                                version: pi_rpc::client::probe_version_of(&command),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                shell.pi_installs = found;
+                shell.pi_scan_running = false;
+                // Self-heal: a stored choice whose file is gone falls back to
+                // the bundled pi, matching what resolution already does. A
+                // file that still exists but missed this scan (the machine's
+                // PATH changed) is left alone — resolution will keep using
+                // it, so the setting must too.
+                let stored = shell
+                    .settings_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.pi_source.clone());
+                if let Some(stored) = stored
+                    && stored != "bundled"
+                    && !std::path::Path::new(&stored).is_file()
+                {
+                    crate::settings::save_setting(|settings| {
+                        settings.pi_source = Some("bundled".to_string());
+                    });
+                    if let Some(snapshot) = shell.settings_snapshot.as_mut() {
+                        snapshot.pi_source = "bundled".to_string();
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -2792,10 +2900,11 @@ impl PidoApp {
     /// Re-run the provider probes in the background and refresh the status
     /// dots; also updates the process-wide environment cache.
     pub fn refresh_providers(&mut self, cx: &mut Context<Self>) {
+        let pi_selection = crate::settings::Settings::load().pi_source().to_rpc();
         cx.spawn(async move |this, cx| {
             let ready = cx
                 .background_executor()
-                .spawn(async { crate::state::probe_ready_providers_blocking() })
+                .spawn(async move { crate::state::probe_ready_providers_blocking(&pi_selection) })
                 .await;
             if let Ok(mut cached) = AppState::shared_environment().lock()
                 && let Some(environment) = cached.as_mut()
@@ -2849,7 +2958,8 @@ impl PidoApp {
         {
             pump.cancel();
         }
-        let probe = pi_rpc::client::probe_pi_install(None);
+        let pi_selection = crate::settings::Settings::load().pi_source().to_rpc();
+        let probe = pi_rpc::client::probe_pi_install(None, &pi_selection);
         let Some(command) = probe.command().cloned() else {
             self.settings_error("pi is not installed or not runnable".to_string(), cx);
             return;
@@ -3145,7 +3255,8 @@ impl PidoApp {
         // Resolve pi the way the session spawner does — desktop launches
         // often miss the installer's PATH entries, and the bundled pi needs
         // its node + entry script spelled out.
-        let probe = pi_rpc::client::probe_pi_install(None);
+        let pi_selection = crate::settings::Settings::load().pi_source().to_rpc();
+        let probe = pi_rpc::client::probe_pi_install(None, &pi_selection);
         let pi = probe
             .command()
             .cloned()

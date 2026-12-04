@@ -11,3 +11,13 @@ mark-preview.png
 svg-*.png
 cairo-*.png
 *-compare.png
+
+# Local release-build artifacts (CI rebuilds these from the tag).
+/stage/
+pido-*-windows-x64.zip
+pido-*-windows-x64-setup.exe
+pido-checksums.txt
+*.log.out
+# Agent session files.
+/.acl-recovery/
+/.zcode/

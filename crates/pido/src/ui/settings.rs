@@ -78,6 +78,30 @@ impl SettingsPage {
     }
 }
 
+/// One scanned pi installation on this machine, for the settings picker.
+#[derive(Debug, Clone)]
+pub struct PiInstallInfo {
+    /// Absolute path of the executable (a `.cmd`/`.bat` shim on Windows).
+    pub path: String,
+    /// `pi --version` output, when the probe answered.
+    pub version: Option<String>,
+}
+
+impl PiInstallInfo {
+    /// The segment's label: the version when known, else the install
+    /// directory's name.
+    pub fn label(&self) -> String {
+        match &self.version {
+            Some(version) => format!("pi {version}"),
+            None => std::path::Path::new(&self.path)
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.path.clone()),
+        }
+    }
+}
+
 /// Everything the window shows, read once per open. Files are tiny, so a
 /// synchronous read on the click path is fine — and keeps the render path
 /// free of file IO.
@@ -86,6 +110,8 @@ pub struct SettingsSnapshot {
     pub theme_pref: ThemePref,
     pub locale: String,
     pub queue_mode: String,
+    /// `"bundled"` or the picked installation's path, as stored.
+    pub pi_source: String,
     pub update_check: bool,
     pub agent_dir: Option<PathBuf>,
     /// The active session's project directory, when one is open; project
@@ -117,6 +143,7 @@ impl SettingsSnapshot {
             theme_pref: persisted.theme_pref(),
             locale: persisted.locale.unwrap_or_else(|| i18n::ZH.to_string()),
             queue_mode: persisted.queue_mode.unwrap_or_else(|| "steer".to_string()),
+            pi_source: persisted.pi_source.clone().unwrap_or_else(|| "bundled".to_string()),
             update_check: persisted.update_check.unwrap_or(true),
             project_cwd: project_cwd.map(Path::to_path_buf),
             pi_settings: pi_rpc::client::pi_agent_settings(),
@@ -537,6 +564,14 @@ fn general_page(
             block
                 .child(
                     row(
+                        i18n::t(cx, "settings_pi_source"),
+                        Some(i18n::t(cx, "settings_pi_source_detail")),
+                        cx,
+                    )
+                    .child(pi_source_segs(shell, view, cx)),
+                )
+                .child(
+                    row(
                         i18n::t(cx, "auto_compact"),
                         Some(i18n::t(cx, "auto_compact_detail")),
                         cx,
@@ -674,6 +709,74 @@ fn live_connection(shell: &PidoApp, cx: &App) -> bool {
         shell.slot().state.read(cx).conn,
         Conn::Live | Conn::Reconnecting { .. }
     )
+}
+
+/// The pi-source segments: the bundled pi plus every installation the
+/// background scan found. Kept as a helper because the surrounding row
+/// builder already holds a `cx` borrow.
+fn pi_source_segs(shell: &PidoApp, view: &Entity<PidoApp>, cx: &App) -> Div {
+    let selected = shell
+        .settings_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.pi_source.as_str())
+        .unwrap_or("bundled");
+    let mut group = div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().colors.border)
+        .p_1()
+        .child(seg(
+            "pi-bundled",
+            i18n::t(cx, "pi_source_bundled"),
+            selected == "bundled",
+            view,
+            cx,
+            pi_source_click(crate::settings::PiSourcePref::Bundled),
+        ));
+    for install in &shell.pi_installs {
+        let stored = install.path.clone();
+        group = group.child(seg(
+            stored.clone(),
+            install.label(),
+            selected == stored.as_str(),
+            view,
+            cx,
+            pi_source_click(crate::settings::PiSourcePref::Path(std::path::PathBuf::from(
+                stored,
+            ))),
+        ));
+    }
+    if shell.pi_scan_running {
+        group = group.child(
+            div()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .text_color(cx.theme().colors.fg_subtle)
+                .child(i18n::t(cx, "pi_scan_running").to_string()),
+        );
+    }
+    group
+}
+
+fn pi_source_click(
+    pref: crate::settings::PiSourcePref,
+) -> impl Fn(&mut PidoApp, &mut gpui::Context<PidoApp>) + 'static {
+    move |shell, cx| {
+        save_setting(|settings| settings.set_pi_source(&pref));
+        // New connections spawn the chosen pi; forget the cached probe so
+        // the next slot's banner reflects it. Live sessions are untouched —
+        // reconnecting applies the choice.
+        crate::state::AppState::clear_shared_environment();
+        if let Some(snapshot) = shell.settings_snapshot.as_mut() {
+            snapshot.pi_source = pref.to_stored();
+        }
+        cx.notify();
+    }
 }
 
 fn theme_click(pref: ThemePref) -> impl Fn(&mut PidoApp, &mut gpui::Context<PidoApp>) + 'static {

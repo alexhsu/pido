@@ -17,8 +17,9 @@ pub mod resources;
 pub mod sessions;
 
 pub use client::{
-    ClientEvent, DisconnectReason, PI_BUNDLE_ENV, PI_PATH_ENV, PiClient, PiCommand, PiProbe,
-    PiProcessConfig, probe_auth, probe_pi_install,
+    ClientEvent, DisconnectReason, PI_BUNDLE_ENV, PI_PATH_ENV, PiClient, PiCommand, PiInstall,
+    PiProbe, PiProcessConfig, PiSelection, probe_auth, probe_pi_install, probe_version_of,
+    scan_pi_installs,
 };
 pub use protocol::{
     AgentMessage, Command, Event, Request, Response, RpcRecord, StreamingBehavior, parse_record,

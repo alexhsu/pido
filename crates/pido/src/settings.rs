@@ -48,6 +48,11 @@ pub struct Settings {
     /// `"follow_up"`. Pure client preference; pi has no server-side default.
     #[serde(default)]
     pub queue_mode: Option<String>,
+    /// Which pi sessions run: `"bundled"` (the default, also for absent or
+    /// unknown values) or the absolute path of an installation picked in
+    /// settings. See [`Settings::pi_source`].
+    #[serde(default)]
+    pub pi_source: Option<String>,
     /// Whether to look for a newer release at startup. Absent means yes.
     pub update_check: Option<bool>,
     /// Sessions open when the app last quit; each restarts in its own slot.
@@ -69,6 +74,41 @@ pub enum ThemePref {
     Dark,
     Light,
     System,
+}
+
+/// Which pi sessions run, as the settings picker offers it: the app's
+/// bundled one (default) or a specific installation found on the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiSourcePref {
+    Bundled,
+    Path(PathBuf),
+}
+
+impl PiSourcePref {
+    /// The stored value, with missing or unknown strings folded into the
+    /// bundled default.
+    pub fn from_stored(value: Option<&str>) -> Self {
+        match value {
+            None | Some("bundled") => Self::Bundled,
+            Some(path) => Self::Path(PathBuf::from(path)),
+        }
+    }
+
+    /// The storage key: `"bundled"` or the installation's path.
+    pub fn to_stored(&self) -> String {
+        match self {
+            Self::Bundled => "bundled".to_string(),
+            Self::Path(path) => path.display().to_string(),
+        }
+    }
+
+    /// What the spawn layer understands.
+    pub fn to_rpc(&self) -> pi_rpc::client::PiSelection {
+        match self {
+            Self::Bundled => pi_rpc::client::PiSelection::Bundled,
+            Self::Path(path) => pi_rpc::client::PiSelection::Path(path.clone()),
+        }
+    }
 }
 
 impl Settings {
@@ -93,6 +133,16 @@ impl Settings {
             }
             .to_string(),
         );
+    }
+
+    /// The pi installations run by new sessions. Absent or unknown stored
+    /// values mean the bundled pi.
+    pub fn pi_source(&self) -> PiSourcePref {
+        PiSourcePref::from_stored(self.pi_source.as_deref())
+    }
+
+    pub fn set_pi_source(&mut self, pref: &PiSourcePref) {
+        self.pi_source = Some(pref.to_stored());
     }
     pub fn path() -> Option<PathBuf> {
         dirs::config_dir().map(|dir| dir.join("pido").join("settings.json"))
@@ -176,4 +226,30 @@ pub fn apply_theme_pref(pref: ThemePref, cx: &mut gpui::App) {
         ThemePref::System => Mode::from(cx.window_appearance()),
     };
     Theme::set_mode_now(mode, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PiSourcePref, Settings};
+
+    #[test]
+    fn pi_source_parses_stored_values_with_a_bundled_default() {
+        // Absent and unknown values mean the bundled pi; a path round-trips.
+        assert_eq!(Settings::default().pi_source(), PiSourcePref::Bundled);
+        assert_eq!(
+            PiSourcePref::from_stored(Some("bundled")),
+            PiSourcePref::Bundled
+        );
+        assert_eq!(
+            PiSourcePref::from_stored(Some("garbage")),
+            PiSourcePref::Path("garbage".into())
+        );
+        let pref = PiSourcePref::Path(r"C:\tools\pi.cmd".into());
+        assert_eq!(pref.to_stored(), r"C:\tools\pi.cmd");
+        assert_eq!(PiSourcePref::from_stored(Some(&pref.to_stored())), pref);
+        assert_eq!(
+            pref.to_rpc(),
+            pi_rpc::client::PiSelection::Path(r"C:\tools\pi.cmd".into())
+        );
+    }
 }

@@ -75,6 +75,9 @@ pub struct Environment {
     /// pi's resolved `retry.enabled`, read from its settings files during
     /// the probe; `get_state` does not carry it.
     pub auto_retry: bool,
+    /// Whether the probed pi is the app's bundled one, for the welcome
+    /// banner's source label.
+    pub pi_bundled: bool,
 }
 
 /// A line in the transcript.
@@ -1253,11 +1256,16 @@ impl AppState {
             return;
         }
         let cwd = self.cwd.clone();
+        let pi_selection = crate::settings::Settings::load().pi_source().to_rpc();
         cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
                 .spawn(async move {
-                    let probe = pi_rpc::client::probe_pi_install(None);
+                    let probe = pi_rpc::client::probe_pi_install(None, &pi_selection);
+                    let pi_bundled = probe
+                        .command()
+                        .map(|command| command.is_bundled())
+                        .unwrap_or(false);
                     let Some(pi_version) = probe.version().map(str::to_string) else {
                         // Missing or broken: keep the difference so the banner
                         // can say which, and hand over the failure text.
@@ -1266,15 +1274,17 @@ impl AppState {
                             pi_error: probe.problem(),
                             ready_providers: Vec::new(),
                             auto_retry: true,
+                            pi_bundled,
                         };
                     };
                     let retry_enabled = pi_rpc::client::pi_retry_enabled(cwd.as_deref());
-                    let ready_providers = probe_ready_providers_blocking();
+                    let ready_providers = probe_ready_providers_blocking(&pi_selection);
                     Environment {
                         pi_version: Some(pi_version),
                         pi_error: None,
                         ready_providers,
                         auto_retry: retry_enabled,
+                        pi_bundled,
                     }
                 })
                 .await;
@@ -1296,6 +1306,15 @@ impl AppState {
         static CELL: std::sync::OnceLock<std::sync::Mutex<Option<Environment>>> =
             std::sync::OnceLock::new();
         CELL.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    /// Forget the cached probe, so the next slot re-probes — used when the
+    /// pi choice changes in settings and the stored probe no longer matches
+    /// what a new connection would spawn.
+    pub(crate) fn clear_shared_environment() {
+        if let Ok(mut cached) = Self::shared_environment().lock() {
+            *cached = None;
+        }
     }
 
     // -- session lifecycle --------------------------------------------------
@@ -1371,7 +1390,12 @@ impl AppState {
             self.last_session_loaded = true;
         }
         args.extend(extra_args);
-        let config = PiProcessConfig::new(&cwd).with_args(args);
+        // The pi choice is read per connection, so a settings change reaches
+        // the next session without a restart.
+        let pi_selection = crate::settings::Settings::load().pi_source().to_rpc();
+        let config = PiProcessConfig::new(&cwd)
+            .with_args(args)
+            .with_pi_selection(pi_selection);
         log::info!("state: connecting in {}", config.cwd.display());
         cx.spawn(async move |this, cx| {
             let spawned = cx
@@ -4695,8 +4719,11 @@ impl AppState {
                     self.thinking_level = Some(level);
                 }
             }
-            // Declared so it parses; no UI yet.
-            Event::EntryAppended => {}
+            // Declared so it parses. pi 1.8's `pi.appendUsage()` rides this
+            // event (subagent and cache-warm usage live outside messages and
+            // can land when no run settles afterwards), so pull the stats it
+            // feeds instead of waiting for the next turn.
+            Event::EntryAppended => self.refresh_stats(cx),
             Event::QueueUpdate {
                 steering,
                 follow_up,
@@ -5628,14 +5655,18 @@ fn probe_providers() -> Vec<String> {
 /// The candidate providers filtered down to the ones whose `pi auth check`
 /// passes right now. Blocking (one pi process per provider) — run it on a
 /// background executor; the settings window's refresh button does.
-pub(crate) fn probe_ready_providers_blocking() -> Vec<String> {
+pub(crate) fn probe_ready_providers_blocking(
+    pi_selection: &pi_rpc::client::PiSelection,
+) -> Vec<String> {
     let providers = probe_providers();
     std::thread::scope(|scope| {
         let handles = providers
             .into_iter()
             .map(|provider| {
+                let pi_selection = pi_selection.clone();
                 scope.spawn(move || {
-                    let ready = pi_rpc::client::probe_auth(&provider, None).unwrap_or(false);
+                    let ready =
+                        pi_rpc::client::probe_auth(&provider, None, &pi_selection).unwrap_or(false);
                     (provider, ready)
                 })
             })

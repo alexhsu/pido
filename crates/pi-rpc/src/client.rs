@@ -17,7 +17,7 @@
 //! pi stdin  ◀── send()/request()                     └─▶ pending one-shots
 //! ```
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
@@ -99,6 +99,26 @@ impl PiCommand {
             format!("{} {}", self.program.display(), self.args.join(" "))
         }
     }
+
+    /// Whether this is the bundled form (`node <cli.js>`) rather than a
+    /// single user executable — the settings picker labels the two.
+    pub fn is_bundled(&self) -> bool {
+        !self.args.is_empty()
+    }
+}
+
+/// Which pi a session should run: the one bundled with the app (default) or
+/// a specific installation picked in settings. An explicit `pi_path` and
+/// [`PI_PATH_ENV`] still win over both.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PiSelection {
+    /// The pi shipped in the app package. When no bundle is present the
+    /// user's own installation is used, as before the bundle existed.
+    #[default]
+    Bundled,
+    /// A concrete installation. A vanished one warns and falls back to the
+    /// bundled pi.
+    Path(PathBuf),
 }
 
 /// Overrides where `pi` lives. A GUI launch (a `.desktop` entry or an
@@ -116,18 +136,22 @@ pub const PI_BUNDLE_ENV: &str = "PIDO_PI_BUNDLE";
 /// `Command::new`: Windows needs the `pi.cmd` npm shim (std does no `PATHEXT`
 /// lookup), and on Unix a desktop-launched app has a `PATH` that misses the
 /// directories installers write to, so the well-known ones are tried after
-/// `PATH`. An explicit path — or [`PI_PATH_ENV`] — always wins. A pi bundled
-/// into the app package (see [`pi_bundle_dir`]) beats the user's `PATH`
-/// tiers so the package works without any install; [`PI_PATH_ENV`] escapes
-/// it for users who want their own pi.
-fn resolve_pi_command(explicit: Option<&Path>) -> PiCommand {
+/// `PATH`. An explicit path — or [`PI_PATH_ENV`] — always wins. The
+/// [`PiSelection`] decides between the app's bundled pi (default) and a
+/// user-chosen installation; [`PI_PATH_ENV`] still escapes both for users
+/// who want to pin one by hand.
+fn resolve_pi_command(explicit: Option<&Path>, selection: &PiSelection) -> PiCommand {
     let bundle = pi_bundle_dir();
-    resolve_pi_command_with(bundle.as_deref(), explicit)
+    resolve_pi_command_with(bundle.as_deref(), explicit, selection)
 }
 
 /// The env-free core of the resolution, split for tests: `bundle_dir` is
 /// what [`pi_bundle_dir`] found (or a fake for testing).
-fn resolve_pi_command_with(bundle_dir: Option<&Path>, explicit: Option<&Path>) -> PiCommand {
+fn resolve_pi_command_with(
+    bundle_dir: Option<&Path>,
+    explicit: Option<&Path>,
+    selection: &PiSelection,
+) -> PiCommand {
     if let Some(path) = explicit {
         return PiCommand::system(path);
     }
@@ -143,7 +167,21 @@ fn resolve_pi_command_with(bundle_dir: Option<&Path>, explicit: Option<&Path>) -
             candidate.display()
         );
     }
-    if let Some(dir) = bundle_dir
+    let mut prefer_bundled = matches!(selection, PiSelection::Bundled);
+    if let PiSelection::Path(path) = selection {
+        if is_runnable(path) {
+            return PiCommand::system(path);
+        }
+        // The chosen installation vanished (uninstalled, node version
+        // pruned): say so, then default back to the bundled pi.
+        prefer_bundled = true;
+        log::warn!(
+            "pi-rpc: the chosen pi ({}) is not runnable; using the bundled one",
+            path.display()
+        );
+    }
+    if prefer_bundled
+        && let Some(dir) = bundle_dir
         && let Some(command) = bundled_pi_command(dir)
     {
         log::info!("pi-rpc: using the bundled pi ({})", command.display());
@@ -229,6 +267,41 @@ fn pi_bundle_dir() -> Option<PathBuf> {
     pi_bundle_dir_from(&candidates)
 }
 
+/// One pi installation found on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiInstall {
+    pub path: PathBuf,
+}
+
+/// Every pi installation visible on this machine, in the same search order
+/// [`resolve_pi_command`] uses for its user tiers: `PATH` first, then the
+/// installer directories and Node-manager releases. The bundled pi is not a
+/// scan result — it is the app's own and the settings picker offers it
+/// separately.
+pub fn scan_pi_installs() -> Vec<PiInstall> {
+    let mut found = Vec::new();
+    #[cfg(windows)]
+    {
+        found.extend(find_all_in_dirs(path_dirs(), ["pi.cmd", "pi.exe", "pi.bat"]));
+    }
+    #[cfg(not(windows))]
+    {
+        found.extend(find_all_in_dirs(path_dirs(), ["pi"]));
+        found.extend(scan_unix_fallbacks());
+    }
+    // The same install can be reachable through several names or PATH
+    // entries; canonicalize (best effort) so it is offered once.
+    let mut seen = HashSet::new();
+    let mut installs = Vec::new();
+    for path in found {
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            installs.push(PiInstall { path });
+        }
+    }
+    installs
+}
+
 /// The first candidate that is a usable pi bundle.
 fn pi_bundle_dir_from(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find_map(|dir| {
@@ -252,16 +325,26 @@ where
     I: IntoIterator<Item = PathBuf>,
     N: IntoIterator<Item = &'static str>,
 {
+    find_all_in_dirs(dirs, names).into_iter().next()
+}
+
+/// Every runnable file called any of `names` in `dirs`, in search order.
+fn find_all_in_dirs<I, N>(dirs: I, names: N) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+    N: IntoIterator<Item = &'static str>,
+{
     let names = names.into_iter().collect::<Vec<_>>();
+    let mut found = Vec::new();
     for dir in dirs {
         for name in &names {
             let candidate = dir.join(name);
-            if is_runnable(&candidate) {
-                return Some(candidate);
+            if is_runnable(&candidate) && !found.contains(&candidate) {
+                found.push(candidate);
             }
         }
     }
-    None
+    found
 }
 
 /// Whether `path` is a file this process may execute. On Unix a missing
@@ -287,16 +370,19 @@ fn has_execute_bit(_metadata: &std::fs::Metadata) -> bool {
 /// The per-user and system directories an installer is likely to have used.
 #[cfg(not(windows))]
 fn find_in_unix_fallbacks() -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let user_dirs = UNIX_PI_DIRS.iter().map(|dir| home.join(dir));
-    if let Some(found) = find_in_dirs(user_dirs, ["pi"]) {
-        return Some(found);
-    }
-    if let Some(found) = find_in_node_managers(&home) {
-        return Some(found);
-    }
-    let system_dirs = UNIX_PI_ROOTS.iter().map(PathBuf::from);
-    find_in_dirs(system_dirs, ["pi"])
+    scan_unix_fallbacks().into_iter().next()
+}
+
+/// Every pi in the fallback directories, in search order.
+#[cfg(not(windows))]
+fn scan_unix_fallbacks() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let mut found = find_all_in_dirs(UNIX_PI_DIRS.iter().map(|dir| home.join(dir)), ["pi"]);
+    found.extend(scan_node_managers(&home));
+    found.extend(find_all_in_dirs(UNIX_PI_ROOTS.iter().map(PathBuf::from), ["pi"]));
+    found
 }
 
 /// Where version-managed Node installs keep their global binaries. `nvm` and
@@ -312,6 +398,12 @@ const NODE_MANAGER_ROOTS: &[&str] = &[
 /// The `pi` of the newest Node release under `home`, if any is installed.
 #[cfg(not(windows))]
 fn find_in_node_managers(home: &Path) -> Option<PathBuf> {
+    scan_node_managers(home).into_iter().next()
+}
+
+/// The `pi` of every Node release under `home`, newest release first.
+#[cfg(not(windows))]
+fn scan_node_managers(home: &Path) -> Vec<PathBuf> {
     let mut found: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
     for root in NODE_MANAGER_ROOTS {
         let Ok(entries) = std::fs::read_dir(home.join(root)) else {
@@ -328,7 +420,7 @@ fn find_in_node_managers(home: &Path) -> Option<PathBuf> {
         }
     }
     found.sort_by_key(|left| std::cmp::Reverse(left.0));
-    found.into_iter().next().map(|(_, path)| path)
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 /// `v22.19.0` → `(22, 19, 0)`; anything unparseable sorts as zero.
@@ -388,6 +480,9 @@ pub struct PiProcessConfig {
     pub extra_args: Vec<String>,
     /// Override the `pi` executable path; defaults to searching `PATH`.
     pub pi_path: Option<PathBuf>,
+    /// Which pi to run when [`Self::pi_path`] is not set: the app's bundled
+    /// one (default) or an installation chosen in settings.
+    pub pi_selection: PiSelection,
 }
 
 impl PiProcessConfig {
@@ -396,11 +491,17 @@ impl PiProcessConfig {
             cwd: cwd.into(),
             extra_args: Vec::new(),
             pi_path: None,
+            pi_selection: PiSelection::default(),
         }
     }
 
     pub fn with_args(mut self, extra_args: Vec<String>) -> Self {
         self.extra_args = extra_args;
+        self
+    }
+
+    pub fn with_pi_selection(mut self, pi_selection: PiSelection) -> Self {
+        self.pi_selection = pi_selection;
         self
     }
 }
@@ -500,7 +601,7 @@ impl PiClient {
         if !config.cwd.exists() {
             anyhow::bail!("working directory does not exist: {}", config.cwd.display());
         }
-        let pi = resolve_pi_command(config.pi_path.as_deref());
+        let pi = resolve_pi_command(config.pi_path.as_deref(), &config.pi_selection);
         let mut command = pi_command_of(&pi);
         command
             .args(&pi.args)
@@ -1096,8 +1197,8 @@ impl PiProbe {
 /// see the installer's directory and an installed-but-unrunnable CLI both used
 /// to read as "pi is not installed", which sent users looking for the wrong
 /// problem.
-pub fn probe_pi_install(pi_path: Option<&PathBuf>) -> PiProbe {
-    let pi = resolve_pi_command(pi_path.map(Path::new));
+pub fn probe_pi_install(pi_path: Option<&PathBuf>, selection: &PiSelection) -> PiProbe {
+    let pi = resolve_pi_command(pi_path.map(Path::new), selection);
     let mut command = pi_command_of(&pi);
     command.args(&pi.args).arg("--version").stdin(Stdio::null());
     #[cfg(windows)]
@@ -1121,6 +1222,19 @@ pub fn probe_pi_install(pi_path: Option<&PathBuf>) -> PiProbe {
     }
 }
 
+/// `pi --version` for an already-resolved command; `None` when it fails to
+/// run or exits nonzero. Used to label scanned installations in the settings
+/// picker, where [`probe_pi_install`]'s resolution is not wanted.
+pub fn probe_version_of(pi: &PiCommand) -> Option<String> {
+    let mut command = pi_command_of(pi);
+    command.args(&pi.args).arg("--version").stdin(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let output = command.output().ok()?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !version.is_empty()).then_some(version)
+}
+
 /// The first `count` non-empty lines of `text`, joined with ` · ` and capped
 /// at 300 characters, for a banner.
 fn first_lines(text: &str, count: usize) -> String {
@@ -1138,8 +1252,12 @@ fn first_lines(text: &str, count: usize) -> String {
 ///
 /// `Ok(true)` ready, `Ok(false)` not ready, `Err` when the command itself
 /// could not run. Exit codes: 0 ready, 1 not_ready, 2 error.
-pub fn probe_auth(provider: &str, pi_path: Option<&PathBuf>) -> anyhow::Result<bool> {
-    let pi = resolve_pi_command(pi_path.map(Path::new));
+pub fn probe_auth(
+    provider: &str,
+    pi_path: Option<&PathBuf>,
+    selection: &PiSelection,
+) -> anyhow::Result<bool> {
+    let pi = resolve_pi_command(pi_path.map(Path::new), selection);
     let mut command = pi_command_of(&pi);
     command
         .args(&pi.args)
@@ -1187,7 +1305,7 @@ mod tests {
         // This machine has pi installed (it is a project prerequisite), so a
         // successful probe here validates the plumbing end to end.
         if which_pi().is_some() {
-            assert!(probe_pi_install(None).version().is_some());
+            assert!(probe_pi_install(None, &PiSelection::Bundled).version().is_some());
         }
     }
 
@@ -1202,7 +1320,7 @@ mod tests {
     #[test]
     fn a_missing_program_is_missing_not_broken() {
         let absent = PathBuf::from("pido-test-no-such-directory").join("pi");
-        assert_eq!(probe_pi_install(Some(&absent)), PiProbe::Missing);
+        assert_eq!(probe_pi_install(Some(&absent), &PiSelection::Bundled), PiProbe::Missing);
     }
 
     /// A script standing in for `pi`: records whether a non-executable file
@@ -1382,7 +1500,7 @@ mod tests {
             std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
 
-        let resolved = resolve_pi_command_with(Some(&bundle), None);
+        let resolved = resolve_pi_command_with(Some(&bundle), None, &PiSelection::Bundled);
         assert_eq!(resolved.program, node);
         assert_eq!(
             resolved.args,
@@ -1403,7 +1521,7 @@ mod tests {
         // The concrete hit is machine-dependent (a bare `pi` on CI, a real
         // install elsewhere); what matters is that it is the system form,
         // never the bundled one.
-        let resolved = resolve_pi_command_with(None, None);
+        let resolved = resolve_pi_command_with(None, None, &PiSelection::Bundled);
         assert!(
             resolved.args.is_empty(),
             "the fallback is a single executable, got {}",
@@ -1411,7 +1529,7 @@ mod tests {
         );
         // An explicit path always wins over everything.
         let explicit = PathBuf::from("/custom/pi");
-        let resolved = resolve_pi_command_with(Some(&explicit), Some(&explicit));
+        let resolved = resolve_pi_command_with(Some(&explicit), Some(&explicit), &PiSelection::Bundled);
         assert_eq!(resolved.program, explicit);
     }
 
@@ -1437,7 +1555,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
-        let resolved = resolve_pi_command_with(Some(&bundle), None);
+        let resolved = resolve_pi_command_with(Some(&bundle), None, &PiSelection::Bundled);
         let path = pi_command_of(&resolved)
             .get_envs()
             .find(|(key, _)| key.to_string_lossy() == "PATH")
@@ -1466,5 +1584,92 @@ mod tests {
             std::env::split_paths(&path).next().as_deref(),
             Some(dir.path())
         );
+    }
+
+    /// A runnable stub file, chmod'ed on Unix where the execute bit counts.
+    fn runnable_stub(path: &Path) {
+        std::fs::write(path, "").expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+    }
+
+    #[test]
+    fn resolve_pi_command_uses_a_chosen_installation_over_the_bundle() {
+        let (_dir, bundle) = fake_bundle();
+        let node_dir = bundle.join("node").join("bin");
+        std::fs::create_dir_all(&node_dir).expect("node dir");
+        runnable_stub(&node_dir.join(if cfg!(windows) { "node.exe" } else { "node" }));
+
+        let chosen = tempfile::tempdir().expect("tempdir");
+        let pi = chosen.path().join(if cfg!(windows) { "pi.cmd" } else { "pi" });
+        runnable_stub(&pi);
+
+        // Without a choice the bundle wins; with one, the chosen pi does.
+        let bundled = resolve_pi_command_with(Some(&bundle), None, &PiSelection::Bundled);
+        assert!(!bundled.args.is_empty(), "the bundle form is node + script");
+        let resolved = resolve_pi_command_with(Some(&bundle), None, &PiSelection::Path(pi.clone()));
+        assert_eq!(resolved.program, pi);
+        assert!(resolved.args.is_empty());
+    }
+
+    #[test]
+    fn resolve_pi_command_falls_back_when_the_choice_vanished() {
+        // A picked installation that has since been deleted must not become
+        // a dead session: it falls back to the bundle, and only then to PATH.
+        let (_dir, bundle) = fake_bundle();
+        let node_dir = bundle.join("node").join("bin");
+        std::fs::create_dir_all(&node_dir).expect("node dir");
+        runnable_stub(&node_dir.join(if cfg!(windows) { "node.exe" } else { "node" }));
+
+        let gone = tempfile::tempdir().expect("tempdir").path().join("pi");
+        let resolved = resolve_pi_command_with(Some(&bundle), None, &PiSelection::Path(gone));
+        assert!(!resolved.args.is_empty(), "fell back to the bundled form");
+    }
+
+    #[test]
+    fn find_all_in_dirs_lists_every_hit_in_search_order() {
+        let first = tempfile::tempdir().expect("tempdir");
+        let second = tempfile::tempdir().expect("tempdir");
+        runnable_stub(&first.path().join("pi"));
+        runnable_stub(&second.path().join("pi"));
+
+        let found = find_all_in_dirs(
+            [first.path().to_path_buf(), second.path().to_path_buf()],
+            ["pi"],
+        );
+        assert_eq!(
+            found,
+            vec![first.path().join("pi"), second.path().join("pi")]
+        );
+        // Repeating a directory must not repeat the hit.
+        let found = find_all_in_dirs(
+            [
+                first.path().to_path_buf(),
+                first.path().to_path_buf(),
+                second.path().to_path_buf(),
+            ],
+            ["pi"],
+        );
+        assert_eq!(
+            found,
+            vec![first.path().join("pi"), second.path().join("pi")]
+        );
+    }
+
+    #[test]
+    fn scan_pi_installs_returns_runnable_files() {
+        // The concrete hits are machine-dependent; the invariant is that a
+        // scan result is always something spawnable.
+        for install in scan_pi_installs() {
+            assert!(
+                is_runnable(&install.path),
+                "scanned {} is not runnable",
+                install.path.display()
+            );
+        }
     }
 }

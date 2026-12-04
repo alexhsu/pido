@@ -249,6 +249,15 @@ const ZH_STRINGS: &[(&str, &str)] = &[
     ("appearance_system", "跟随系统"),
     ("settings_language_detail", "界面显示语言。"),
     ("settings_pi_behavior", "pi 行为"),
+    ("settings_pi_source", "pi 来源"),
+    (
+        "settings_pi_source_detail",
+        "会话运行哪个 pi:应用内置的,或本机安装的。重新连接或重启后生效。",
+    ),
+    ("pi_source_bundled", "内置 pi"),
+    ("pi_scan_running", "正在扫描…"),
+    ("pi_env_bundled", "内置"),
+    ("pi_env_installed", "安装"),
     ("auto_compact_detail", "上下文接近上限时自动压缩会话。"),
     ("compact_now_detail", "手动压缩当前会话的上下文。"),
     ("run_now", "立即执行"),
@@ -635,6 +644,15 @@ const EN_STRINGS: &[(&str, &str)] = &[
         "The language the interface displays in.",
     ),
     ("settings_pi_behavior", "pi behavior"),
+    ("settings_pi_source", "Pi source"),
+    (
+        "settings_pi_source_detail",
+        "Which pi sessions run: the one bundled with the app, or an install found on this machine. Applies to new connections.",
+    ),
+    ("pi_source_bundled", "Bundled pi"),
+    ("pi_scan_running", "Scanning…"),
+    ("pi_env_bundled", "bundled"),
+    ("pi_env_installed", "installed"),
     (
         "auto_compact_detail",
         "Compact the session automatically as the context nears its limit.",
@@ -851,11 +869,13 @@ pub fn is_zh(cx: &App) -> bool {
     cx.global::<I18n>().locale().tag == ZH
 }
 
-/// A wall-clock stamp ("11月10日 23:22" / "Nov 10, 23:22").
+/// A wall-clock stamp ("11月10日 23:22" / "Nov 10, 23:22"), in the local
+/// timezone: the raw seconds are UTC.
 pub fn format_time(cx: &App, unix_secs: Option<i64>) -> SharedString {
     let Some(secs) = unix_secs else {
         return SharedString::default();
     };
+    let secs = secs + local_offset_secs(secs);
     let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
     let rest = secs.rem_euclid(86_400);
     let (hour, minute) = (rest / 3_600, rest % 3_600 / 60);
@@ -870,6 +890,15 @@ pub fn format_time(cx: &App, unix_secs: Option<i64>) -> SharedString {
         )
     };
     stamp.into()
+}
+
+/// Seconds the machine's clock sits east of UTC at the instant `unix_secs`,
+/// so UTC stamps render as the wall clock the user sees. Falls back to UTC
+/// (offset 0) when the platform answer is unavailable.
+fn local_offset_secs(unix_secs: i64) -> i64 {
+    chrono::DateTime::from_timestamp(unix_secs, 0)
+        .map(|utc| utc.with_timezone(&chrono::Local).offset().local_minus_utc() as i64)
+        .unwrap_or(0)
 }
 
 const MONTH_EN: [&str; 12] = [
@@ -968,6 +997,17 @@ mod tests {
         assert!(
             only_zh.is_empty() && only_en.is_empty(),
             "keys differ: zh-only {only_zh:?}, en-only {only_en:?}"
+        );
+    }
+
+    /// Real-world offsets are 15-minute multiples within ±14h; the UTC
+    /// fallback (0) passes too, so this only catches gross breakage.
+    #[test]
+    fn local_offset_is_a_plausible_timezone_offset() {
+        let offset = super::local_offset_secs(1_764_000_000);
+        assert!(
+            offset.abs() <= 14 * 3600 && offset % 900 == 0,
+            "implausible UTC offset: {offset}"
         );
     }
 }

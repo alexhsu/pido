@@ -100,7 +100,7 @@ pub fn auth_remove_provider(agent_dir: &Path, provider: &str) -> Result<bool, St
     Ok(true)
 }
 
-/// pi's built-in provider registry, as of 1.6.0: an id outside this list is
+/// pi's built-in provider registry, as of 1.8.0: an id outside this list is
 /// a custom provider and needs a `providers.<id>` entry in models.json
 /// (baseUrl + api + models) before its models are selectable.
 pub const KNOWN_PROVIDER_IDS: &[&str] = &[
@@ -136,6 +136,7 @@ pub const KNOWN_PROVIDER_IDS: &[&str] = &[
     "qwen-token-plan-cn",
     "qwen-token-plan-individual",
     "qwen-token-plan-individual-cn",
+    "radius",
     "together",
     "typesafe",
     "vercel-ai-gateway",
