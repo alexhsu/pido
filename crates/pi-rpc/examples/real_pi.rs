@@ -21,10 +21,7 @@ fn main() -> anyhow::Result<()> {
         "pi version: {:?}",
         pi_rpc::client::probe_pi_install(None, &pi_rpc::client::PiSelection::default())
     );
-    println!(
-        "scanned installs: {:?}",
-        pi_rpc::client::scan_pi_installs()
-    );
+    println!("scanned installs: {:?}", pi_rpc::client::scan_pi_installs());
     println!("spawning pi --mode rpc in {} ...", cwd.display());
 
     let mut args = vec!["--no-session".to_string()];

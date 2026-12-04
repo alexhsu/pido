@@ -2543,8 +2543,7 @@ impl PidoApp {
                     pi_rpc::client::scan_pi_installs()
                         .into_iter()
                         .map(|install| {
-                            let command =
-                                pi_rpc::client::PiCommand::system(install.path.clone());
+                            let command = pi_rpc::client::PiCommand::system(install.path.clone());
                             settings::PiInstallInfo {
                                 path: install.path.display().to_string(),
                                 version: pi_rpc::client::probe_version_of(&command),

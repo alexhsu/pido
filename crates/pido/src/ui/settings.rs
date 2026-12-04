@@ -143,7 +143,10 @@ impl SettingsSnapshot {
             theme_pref: persisted.theme_pref(),
             locale: persisted.locale.unwrap_or_else(|| i18n::ZH.to_string()),
             queue_mode: persisted.queue_mode.unwrap_or_else(|| "steer".to_string()),
-            pi_source: persisted.pi_source.clone().unwrap_or_else(|| "bundled".to_string()),
+            pi_source: persisted
+                .pi_source
+                .clone()
+                .unwrap_or_else(|| "bundled".to_string()),
             update_check: persisted.update_check.unwrap_or(true),
             project_cwd: project_cwd.map(Path::to_path_buf),
             pi_settings: pi_rpc::client::pi_agent_settings(),
@@ -745,9 +748,9 @@ fn pi_source_segs(shell: &PidoApp, view: &Entity<PidoApp>, cx: &App) -> Div {
             selected == stored.as_str(),
             view,
             cx,
-            pi_source_click(crate::settings::PiSourcePref::Path(std::path::PathBuf::from(
-                stored,
-            ))),
+            pi_source_click(crate::settings::PiSourcePref::Path(
+                std::path::PathBuf::from(stored),
+            )),
         ));
     }
     if shell.pi_scan_running {

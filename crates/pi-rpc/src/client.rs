@@ -282,7 +282,10 @@ pub fn scan_pi_installs() -> Vec<PiInstall> {
     let mut found = Vec::new();
     #[cfg(windows)]
     {
-        found.extend(find_all_in_dirs(path_dirs(), ["pi.cmd", "pi.exe", "pi.bat"]));
+        found.extend(find_all_in_dirs(
+            path_dirs(),
+            ["pi.cmd", "pi.exe", "pi.bat"],
+        ));
     }
     #[cfg(not(windows))]
     {
@@ -381,7 +384,10 @@ fn scan_unix_fallbacks() -> Vec<PathBuf> {
     };
     let mut found = find_all_in_dirs(UNIX_PI_DIRS.iter().map(|dir| home.join(dir)), ["pi"]);
     found.extend(scan_node_managers(&home));
-    found.extend(find_all_in_dirs(UNIX_PI_ROOTS.iter().map(PathBuf::from), ["pi"]));
+    found.extend(find_all_in_dirs(
+        UNIX_PI_ROOTS.iter().map(PathBuf::from),
+        ["pi"],
+    ));
     found
 }
 
@@ -1305,7 +1311,11 @@ mod tests {
         // This machine has pi installed (it is a project prerequisite), so a
         // successful probe here validates the plumbing end to end.
         if which_pi().is_some() {
-            assert!(probe_pi_install(None, &PiSelection::Bundled).version().is_some());
+            assert!(
+                probe_pi_install(None, &PiSelection::Bundled)
+                    .version()
+                    .is_some()
+            );
         }
     }
 
@@ -1320,7 +1330,10 @@ mod tests {
     #[test]
     fn a_missing_program_is_missing_not_broken() {
         let absent = PathBuf::from("pido-test-no-such-directory").join("pi");
-        assert_eq!(probe_pi_install(Some(&absent), &PiSelection::Bundled), PiProbe::Missing);
+        assert_eq!(
+            probe_pi_install(Some(&absent), &PiSelection::Bundled),
+            PiProbe::Missing
+        );
     }
 
     /// A script standing in for `pi`: records whether a non-executable file
@@ -1529,7 +1542,8 @@ mod tests {
         );
         // An explicit path always wins over everything.
         let explicit = PathBuf::from("/custom/pi");
-        let resolved = resolve_pi_command_with(Some(&explicit), Some(&explicit), &PiSelection::Bundled);
+        let resolved =
+            resolve_pi_command_with(Some(&explicit), Some(&explicit), &PiSelection::Bundled);
         assert_eq!(resolved.program, explicit);
     }
 
@@ -1592,8 +1606,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
     }
 
@@ -1605,7 +1618,9 @@ mod tests {
         runnable_stub(&node_dir.join(if cfg!(windows) { "node.exe" } else { "node" }));
 
         let chosen = tempfile::tempdir().expect("tempdir");
-        let pi = chosen.path().join(if cfg!(windows) { "pi.cmd" } else { "pi" });
+        let pi = chosen
+            .path()
+            .join(if cfg!(windows) { "pi.cmd" } else { "pi" });
         runnable_stub(&pi);
 
         // Without a choice the bundle wins; with one, the chosen pi does.
