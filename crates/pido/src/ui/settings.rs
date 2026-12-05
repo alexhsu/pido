@@ -18,8 +18,8 @@ use ely_gpui_component::primitives::{Icon, IconName};
 use ely_gpui_component::theme::{ActiveTheme, ControlSize, IconSize};
 use gpui::{
     AnyElement, App, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
-    relative, rgba,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
+    prelude::FluentBuilder, px, relative, rgba,
 };
 use pi_rpc::config;
 use pi_rpc::resources::{
@@ -991,20 +991,31 @@ fn models_page(
         .child(buttons)
 }
 
-/// The letter tile standing in for a provider logo.
-fn provider_tile(label: String, cx: &App) -> Div {
+/// The tile before a provider's name: its own logo where one is bundled
+/// (see `brand::provider_icon`), a letter standing in where none is.
+fn provider_tile(provider: &str, cx: &App) -> Div {
     let colors = &cx.theme().colors;
-    div()
+    let tile = div()
         .flex_none()
         .size(px(24.))
         .rounded(px(6.))
-        .bg(colors.info_subtle)
-        .text_color(colors.info)
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
         .items_center()
-        .justify_center()
-        .child(label)
+        .justify_center();
+    match crate::brand::provider_icon(provider, cx.theme().is_dark()) {
+        Some(icon) => tile.child(
+            gpui::img(icon)
+                .size(px(24.))
+                .object_fit(gpui::ObjectFit::Contain),
+        ),
+        None => {
+            let label = config::provider_display_name(provider);
+            tile.bg(colors.info_subtle)
+                .text_color(colors.info)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label.chars().next().unwrap_or_default().to_string())
+        }
+    }
 }
 
 /// The manager's left column: the set-up providers, the add button pinned
@@ -1048,10 +1059,7 @@ fn provider_column(
                 .cursor_pointer()
                 .when(selected, |row| row.bg(colors.selection))
                 .when(!selected, |row| row.hover(|row| row.bg(colors.hover)))
-                .child(provider_tile(
-                    name.chars().next().map(String::from).unwrap_or_default(),
-                    cx,
-                ))
+                .child(provider_tile(provider, cx))
                 .child(
                     div()
                         .flex_1()
@@ -1207,10 +1215,7 @@ fn provider_detail(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(provider_tile(
-                    display.chars().next().map(String::from).unwrap_or_default(),
-                    cx,
-                ))
+                .child(provider_tile(&provider, cx))
                 .child(
                     div()
                         .text_lg()
@@ -1709,10 +1714,7 @@ fn picker_card(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(provider_tile(
-                    display.chars().next().map(String::from).unwrap_or_default(),
-                    cx,
-                ))
+                .child(provider_tile(id, cx))
                 .child(
                     div()
                         .flex()
@@ -1754,10 +1756,7 @@ fn picker_key_form(shell: &PidoApp, provider: &str, view: &Entity<PidoApp>, cx: 
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(provider_tile(
-                    display.chars().next().map(String::from).unwrap_or_default(),
-                    cx,
-                ))
+                .child(provider_tile(provider, cx))
                 .child(
                     div()
                         .text_base()
