@@ -90,6 +90,13 @@ wayland = []
 windows-manifest = ["dep:embed-resource"]
 x11 = ["scap?/x11"]
 
+# Testable standalone: run `cargo test --features test-support` inside this
+# directory (its own lock, its own target). The [workspace] table is needed
+# because cargo refuses to test a path dependency that is not a workspace
+# member, and the cfg(test) code here needs test-support's optional deps
+# (proptest, postage, futures-concurrency) plus http_client's FakeHttpClient.
+[workspace]
+
 [lib]
 name = "gpui"
 path = "src/gpui.rs"

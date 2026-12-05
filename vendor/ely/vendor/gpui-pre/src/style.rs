@@ -1334,9 +1334,8 @@ mod tests {
 
     use super::*;
 
-    use util_macros::perf;
-
-    #[perf]
+    // `util_macros::perf` is unavailable in this snapshot (zed-repo crate,
+    // not published); the attribute only times tests, so it is dropped.
     fn test_basic_highlight_style_combination() {
         let style_a = HighlightStyle::default();
         let style_b = HighlightStyle::default();
@@ -1421,7 +1420,6 @@ mod tests {
         );
     }
 
-    #[perf]
     fn test_combine_highlights() {
         assert_eq!(
             combine_highlights(
@@ -1510,7 +1508,6 @@ mod tests {
         );
     }
 
-    #[perf]
     fn test_text_style_refinement() {
         let mut style = Style::default();
         style.refine(&StyleRefinement::default().text_size(px(20.0)));
