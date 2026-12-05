@@ -28,6 +28,10 @@ dirs.workspace = true
 log.workspace = true
 ureq.workspace = true
 sha2.workspace = true
+sherpa-onnx.workspace = true
+cpal.workspace = true
+tar.workspace = true
+bzip2.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 env_logger.workspace = true

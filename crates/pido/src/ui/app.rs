@@ -467,6 +467,27 @@ impl PidoApp {
                         input.insert(&text, cx);
                     });
                 }
+                // Dictation appends at the caret, separated by a space
+                // rather than a newline: it continues what was already
+                // typed.
+                let voiced = state.update(cx, |state, _| state.take_pending_voice_text());
+                if let Some(text) = voiced {
+                    let draft = this.slots[ix].draft.clone().expect("draft checked above");
+                    draft.update(cx, |input, cx| {
+                        let text_before_caret = input
+                            .text()
+                            .get(..input.cursor().min(input.text().len()))
+                            .unwrap_or("");
+                        if text_before_caret
+                            .chars()
+                            .next_back()
+                            .is_some_and(|char| !char.is_whitespace())
+                        {
+                            input.insert(" ", cx);
+                        }
+                        input.insert(&text, cx);
+                    });
+                }
             }
         });
         let slot = self

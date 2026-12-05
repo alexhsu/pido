@@ -5,7 +5,9 @@
 //! Spacing and the centered column width come from Ely's `ChatContainer`.
 
 use ely_gpui_component::buttons::{ButtonVariant, IconButton};
-use ely_gpui_component::chat::{Attachment, AttachmentButton, AttachmentChip, PromptInput};
+use ely_gpui_component::chat::{
+    Attachment, AttachmentButton, AttachmentChip, PromptInput, VoiceWaveform,
+};
 use ely_gpui_component::forms::{Choice, Paste};
 use ely_gpui_component::menus::{DropdownMenu, Menu, MenuItem};
 use ely_gpui_component::primitives::IconName;
@@ -19,6 +21,7 @@ use crate::i18n;
 use crate::state::level_slug;
 use crate::state::{AppState, QueueChoice};
 use crate::ui::app::PidoApp;
+use crate::voice;
 
 /// Render the composer block. While the agent runs, Enter sends a steering
 /// message and a separate stop button aborts the run.
@@ -37,6 +40,13 @@ pub fn render(state: &Entity<AppState>, app: &mut PidoApp, cx: &App) -> impl Int
     let paste_state = state.clone();
     let owned_draft = draft.clone();
     let mut input = PromptInput::new("composer", &draft, move |_, cx| {
+        // Enter while the mic is live ends the dictation instead of
+        // sending: recording is the modal activity, and the transcript
+        // joins the draft first — a second Enter then sends it.
+        if matches!(voice::status(), voice::VoiceStatus::Recording { .. }) {
+            send_state.update(cx, |s, cx| s.stop_and_transcribe(cx));
+            return;
+        }
         let text = owned_draft.read(cx).text().to_string();
         // A message may be image-only: the field may be empty while images
         // are staged.
@@ -188,6 +198,7 @@ pub fn render(state: &Entity<AppState>, app: &mut PidoApp, cx: &App) -> impl Int
     // separate stop button appears while the agent runs, next to the
     // steer/follow-up pick that governs mid-run sends.
     let pill = model_pill(s, state.clone(), cx);
+    let mic = voice_mic(s, state.clone(), cx);
     let queue_pick = if streaming {
         let steer_state = state.clone();
         let follow_state = state.clone();
@@ -278,8 +289,8 @@ pub fn render(state: &Entity<AppState>, app: &mut PidoApp, cx: &App) -> impl Int
                 }
             }
         })
-        .child(
-            input.tool(
+        .child({
+            let mut input = input.tool(
                 // A growable spacer with the controls pinned to its right edge:
                 // the component's own spacer then gets no space to expand.
                 div()
@@ -288,11 +299,18 @@ pub fn render(state: &Entity<AppState>, app: &mut PidoApp, cx: &App) -> impl Int
                     .items_center()
                     .justify_end()
                     .gap_1()
+                    .child(mic)
                     .children(queue_pick)
                     .children(image_send)
                     .child(pill),
-            ),
-        )
+            );
+            // The waveform/progress line hugs the field from above, like
+            // the queued-messages row does.
+            if let Some(row) = voice_row(s, state.clone(), cx) {
+                input = input.above(row);
+            }
+            input
+        })
         .when_some(stats_line, |this, line| {
             this.child(
                 div()
@@ -306,6 +324,92 @@ pub fn render(state: &Entity<AppState>, app: &mut PidoApp, cx: &App) -> impl Int
                     .child(line),
             )
         })
+        .into_any_element()
+}
+
+/// The composer's mic button: starts and stops dictation, or offers the
+/// model download while it is missing. Busy states (downloading,
+/// transcribing) and a failed download read as disabled — the settings
+/// page owns the retry.
+fn voice_mic(s: &AppState, state: Entity<AppState>, cx: &App) -> IconButton {
+    let (recording, enabled, tooltip) = match s.voice_status() {
+        voice::VoiceStatus::Recording { .. } => (true, true, i18n::t(cx, "voice_stop")),
+        voice::VoiceStatus::Idle => (false, true, i18n::t(cx, "voice_record")),
+        voice::VoiceStatus::NoModel => (false, true, i18n::t(cx, "voice_model_missing")),
+        voice::VoiceStatus::Downloading { received, total } => {
+            let percent = voice::download_percent(received, total);
+            let label = i18n::t_arg(cx, "voice_model_downloading", "p", &percent.to_string());
+            (false, false, label)
+        }
+        voice::VoiceStatus::Transcribing => (false, false, i18n::t(cx, "voice_transcribing")),
+        voice::VoiceStatus::ModelFailed { .. } => (false, false, i18n::t(cx, "voice_model_failed")),
+    };
+    let click_state = state;
+    IconButton::new(
+        "composer-voice",
+        if recording {
+            IconName::Square
+        } else {
+            IconName::Mic
+        },
+    )
+    .variant(if recording {
+        ButtonVariant::Secondary
+    } else {
+        ButtonVariant::Ghost
+    })
+    .tooltip(tooltip)
+    .disabled(!enabled)
+    .on_click(move |_, _, cx| click_state.update(cx, |s, cx| s.voice_mic_clicked(cx)))
+}
+
+/// The line above the field while voice work runs: the live waveform with
+/// a cancel button while recording, or a quiet progress/transcribing note.
+fn voice_row(s: &AppState, state: Entity<AppState>, cx: &App) -> Option<AnyElement> {
+    match s.voice_status() {
+        voice::VoiceStatus::Recording { since } => {
+            let cancel_state = state;
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(VoiceWaveform::new(
+                        "composer-voice-wave",
+                        since,
+                        crate::voice::bars(),
+                    ))
+                    .child(
+                        IconButton::new("composer-voice-cancel", IconName::X)
+                            .variant(ButtonVariant::Ghost)
+                            .tooltip(i18n::t(cx, "voice_cancel"))
+                            .on_click(move |_, _, cx| {
+                                cancel_state.update(cx, |s, cx| s.voice_cancel(cx));
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        }
+        voice::VoiceStatus::Transcribing => Some(voice_note(cx, i18n::t(cx, "voice_transcribing"))),
+        voice::VoiceStatus::Downloading { received, total } => {
+            let percent = voice::download_percent(received, total);
+            Some(voice_note(
+                cx,
+                i18n::t_arg(cx, "voice_model_downloading", "p", &percent.to_string()),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// A centered, quiet one-line status, styled like the stats caption.
+fn voice_note(cx: &App, label: SharedString) -> AnyElement {
+    div()
+        .flex()
+        .justify_center()
+        .text_size(px(11.))
+        .text_color(cx.theme().colors.fg_subtle)
+        .child(label)
         .into_any_element()
 }
 

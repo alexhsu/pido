@@ -620,6 +620,48 @@ fn general_page(
                     )),
                 )
         })
+        // 语音输入:模型下载与状态。转写是本地的,这里只管模型生命周期。
+        .child({
+            let block = section(i18n::t(cx, "settings_voice"), cx);
+            let status = shell.slot().state.read(cx).voice_status();
+            let (label, action) = match status {
+                crate::voice::VoiceStatus::NoModel => (
+                    i18n::t(cx, "voice_no_model"),
+                    Some((i18n::t(cx, "voice_download"), false)),
+                ),
+                crate::voice::VoiceStatus::ModelFailed { .. } => (
+                    i18n::t(cx, "voice_model_failed"),
+                    Some((i18n::t(cx, "voice_retry"), false)),
+                ),
+                crate::voice::VoiceStatus::Downloading { received, total } => {
+                    let percent = crate::voice::download_percent(received, total);
+                    (
+                        i18n::t_arg(cx, "voice_model_downloading", "p", &percent.to_string()),
+                        Some((i18n::t(cx, "voice_download"), true)),
+                    )
+                }
+                _ => (i18n::t(cx, "voice_model_ready"), None),
+            };
+            let mut line = row(label, Some(i18n::t(cx, "settings_voice_detail")), cx);
+            if let Some((button, disabled)) = action {
+                line = line.child(
+                    Button::new("settings-voice-download", button)
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(disabled)
+                        .on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |shell, cx| {
+                                    shell.slot().state.update(cx, |s, cx| {
+                                        s.start_voice_download(cx);
+                                    });
+                                });
+                            }
+                        }),
+                );
+            }
+            block.child(line)
+        })
         // 队列与更新
         .child(
             section(i18n::t(cx, "settings_queue_update"), cx)

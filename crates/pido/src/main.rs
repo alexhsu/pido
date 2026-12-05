@@ -13,6 +13,7 @@ mod settings;
 mod state;
 mod ui;
 mod update;
+mod voice;
 
 use ely_gpui_component::Assets;
 use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};

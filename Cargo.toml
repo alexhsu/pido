@@ -51,6 +51,15 @@ alacritty_terminal = { version = "0.26", default-features = false }
 polling = "3.8"
 libc = "0.2"
 windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation"] }
+# Voice input: microphone capture, plus sherpa-onnx's SenseVoice recognizer.
+# The crate links a prebuilt static library per platform (its build script
+# fetches it from the sherpa-onnx releases), so nothing ships as a DLL.
+sherpa-onnx = "2.0.3"
+cpal = "0.15"
+# The SenseVoice model arrives as a tar.bz2; only the onnx file and the
+# token list are extracted, in a one-shot background job.
+tar = "0.4"
+bzip2 = "0.5"
 
 [profile.release]
 lto = "thin"

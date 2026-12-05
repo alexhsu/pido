@@ -22,6 +22,7 @@ use pi_rpc::protocol::{
 use pi_rpc::sessions::{self, SessionGroup};
 
 use crate::i18n;
+use crate::voice;
 
 /// Bound for the three initialization requests. A hung Pi must not leave the
 /// window "connecting" for minutes.
@@ -1115,6 +1116,10 @@ pub struct AppState {
     /// Text Esc or a failed send wants put back into the composer. The root
     /// view drains this into the draft field.
     pub pending_composer_text: Option<String>,
+    /// Transcribed speech waiting for this slot's composer. Drained like
+    /// `pending_composer_text`, but inserted at the caret with a space
+    /// rather than a newline: dictation appends to what is already typed.
+    pub pending_voice_text: Option<String>,
     /// Cached session scan keyed by file metadata.
     session_scan: Arc<Mutex<sessions::SessionScanner>>,
     client: Option<PiClient>,
@@ -1206,6 +1211,7 @@ impl AppState {
                 changes_seq: 0,
                 pending_writes: HashMap::new(),
                 pending_composer_text: None,
+                pending_voice_text: None,
                 search_query: String::new(),
                 steer_mode: None,
                 follow_up_mode: None,
@@ -1226,6 +1232,233 @@ impl AppState {
     /// Take text a cancelled/failed action wants restored to the composer.
     pub fn take_pending_composer_text(&mut self) -> Option<String> {
         self.pending_composer_text.take()
+    }
+
+    /// Take text dictation produced for this slot's composer.
+    pub fn take_pending_voice_text(&mut self) -> Option<String> {
+        self.pending_voice_text.take()
+    }
+
+    // -- voice ---------------------------------------------------------------
+
+    /// The voice pipeline's status, for the composer's mic and the settings
+    /// row. The pipeline is global (one microphone, one model), so this is
+    /// a snapshot of the shared runtime, not of this session's state.
+    pub fn voice_status(&self) -> voice::VoiceStatus {
+        voice::status()
+    }
+
+    /// The mic button: fetch the model first when it is missing, then
+    /// start or stop dictation. States that are busy (downloading,
+    /// transcribing) or failed ignore the click — the button reads
+    /// disabled there; this is just the defensive path.
+    pub fn voice_mic_clicked(&mut self, cx: &mut Context<Self>) {
+        match voice::status() {
+            voice::VoiceStatus::NoModel => self.start_voice_download(cx),
+            voice::VoiceStatus::Idle => self.start_recording(cx),
+            voice::VoiceStatus::Recording { .. } => self.stop_and_transcribe(cx),
+            voice::VoiceStatus::Downloading { .. }
+            | voice::VoiceStatus::ModelFailed { .. }
+            | voice::VoiceStatus::Transcribing => {}
+        }
+    }
+
+    /// Fetch the SenseVoice model in the background, mirroring the update
+    /// banner's plumbing: the blocking download writes atomics, a ticker
+    /// folds them into the runtime status every 250 ms. A failure lands in
+    /// `ModelFailed` — dictation stays unavailable until a retry succeeds,
+    /// which is what offline use looks like: no model, no mic.
+    pub fn start_voice_download(&mut self, cx: &mut Context<Self>) {
+        {
+            let mut runtime = voice::lock();
+            if matches!(runtime.status, voice::VoiceStatus::Downloading { .. }) {
+                return;
+            }
+            runtime.status = voice::VoiceStatus::Downloading {
+                received: 0,
+                total: 0,
+            };
+        }
+        cx.notify();
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let received = Arc::new(AtomicU64::new(0));
+        let total = Arc::new(AtomicU64::new(0));
+        let ticker_received = received.clone();
+        let ticker_total = total.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let finished = this
+                    .update(cx, |_, cx| {
+                        let mut runtime = voice::lock();
+                        if let voice::VoiceStatus::Downloading {
+                            received: r,
+                            total: t,
+                        } = &mut runtime.status
+                        {
+                            *r = ticker_received.load(Ordering::Relaxed);
+                            *t = ticker_total.load(Ordering::Relaxed);
+                            cx.notify();
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let download_received = received.clone();
+        let download_total = total.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    voice::download_model(move |received, total| {
+                        download_received.store(received, Ordering::Relaxed);
+                        download_total.store(total, Ordering::Relaxed);
+                    })
+                })
+                .await;
+            let failure = match result {
+                Ok(()) if voice::model_ready() => None,
+                Ok(()) => Some("the model files are missing after download".to_string()),
+                Err(error) => Some(format!("{error:#}")),
+            };
+            this.update(cx, |s, cx| {
+                let mut runtime = voice::lock();
+                runtime.status = match &failure {
+                    Some(message) => voice::VoiceStatus::ModelFailed {
+                        message: message.clone(),
+                    },
+                    None => voice::VoiceStatus::Idle,
+                };
+                drop(runtime);
+                if let Some(message) = failure {
+                    s.push_notice(
+                        NoticeKind::Error,
+                        format!("{}: {message}", i18n::t(cx, "voice_model_failed")),
+                    );
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open the microphone; failures (no device, a wedged driver) become a
+    /// notice and dictation stays available for the next click. A watchdog
+    /// ticker feeds the waveform and stops the capture at the record cap.
+    /// Opening the device takes tens of milliseconds — done inline so the
+    /// mic flips to its recording state in the same frame it succeeds.
+    pub fn start_recording(&mut self, cx: &mut Context<Self>) {
+        let handle = match voice::start_recording() {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.push_notice(
+                    NoticeKind::Warn,
+                    format!("{}: {error}", i18n::t(cx, "voice_record_failed")),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let since = handle.started_at();
+        {
+            let mut runtime = voice::lock();
+            runtime.set_recorder(handle);
+            runtime.status = voice::VoiceStatus::Recording { since };
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let timed_out = voice::lock()
+                    .recording_elapsed()
+                    .is_some_and(|elapsed| elapsed >= voice::max_record());
+                if timed_out {
+                    this.update(cx, |s, cx| s.stop_and_transcribe(cx)).ok();
+                    break;
+                }
+                let recording = matches!(voice::status(), voice::VoiceStatus::Recording { .. });
+                this.update(cx, |_, cx| cx.notify()).ok();
+                if !recording {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Finish dictation: stop the capture, decode its samples off the UI
+    /// thread, and hand the text to this slot's composer through
+    /// `pending_voice_text`. Too-short captures (a click, not speech) go
+    /// back to idle without a decoder round trip.
+    pub fn stop_and_transcribe(&mut self, cx: &mut Context<Self>) {
+        {
+            let mut runtime = voice::lock();
+            if !matches!(runtime.status, voice::VoiceStatus::Recording { .. }) {
+                return;
+            }
+            runtime.status = voice::VoiceStatus::Transcribing;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let recorder = voice::lock().take_recorder();
+                    let Some(recorder) = recorder else {
+                        return Ok(String::new());
+                    };
+                    let rate = recorder.sample_rate();
+                    let elapsed = recorder.elapsed();
+                    let samples = recorder.stop()?;
+                    if elapsed < Duration::from_millis(300) || samples.is_empty() {
+                        return Ok(String::new());
+                    }
+                    let transcriber = voice::Transcriber::shared()?;
+                    transcriber
+                        .lock()
+                        .expect("voice lock")
+                        .transcribe(rate, &samples)
+                })
+                .await;
+            this.update(cx, |s, cx| {
+                {
+                    let mut runtime = voice::lock();
+                    runtime.status = voice::VoiceStatus::Idle;
+                }
+                match decoded {
+                    Ok(text) if !text.trim().is_empty() => s.pending_voice_text = Some(text),
+                    Ok(_) => {}
+                    Err(error) => s.push_notice(
+                        NoticeKind::Warn,
+                        format!("{}: {error}", i18n::t(cx, "voice_transcribe_failed")),
+                    ),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop the recording without transcribing it.
+    pub fn voice_cancel(&mut self, cx: &mut Context<Self>) {
+        let mut runtime = voice::lock();
+        runtime.drop_recorder();
+        runtime.status = voice::VoiceStatus::Idle;
+        drop(runtime);
+        cx.notify();
     }
 
     // -- environment --------------------------------------------------------
@@ -6060,6 +6293,7 @@ mod tests {
             changes_seq: 0,
             pending_writes: HashMap::new(),
             pending_composer_text: None,
+            pending_voice_text: None,
             search_query: String::new(),
             steer_mode: None,
             follow_up_mode: None,

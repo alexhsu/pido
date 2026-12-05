@@ -24,7 +24,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev libxrandr-dev libxi-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev
+            libxcb1-dev libxrandr-dev libxi-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
+            libasound2-dev
           # cosmic-text's fontconfig probe needs the dev package; its name
           # differs between Ubuntu and Debian releases.
           for pkg in libfontconfig1-dev libfontconfig-dev; do
