@@ -347,6 +347,10 @@ impl Element for Img {
                                 style.aspect_ratio = Some(image_size.width / image_size.height);
                             }
 
+                            let sized_automatically =
+                                matches!(style.size.width, Length::Auto)
+                                    && matches!(style.size.height, Length::Auto);
+
                             if let Length::Auto = style.size.width {
                                 style.size.width = match style.size.height {
                                     Length::Definite(DefiniteLength::Absolute(abs_length)) => {
@@ -373,6 +377,45 @@ impl Element for Img {
                                     }
                                     _ => Length::Definite(image_size.height.into()),
                                 };
+                            }
+
+                            // Left to resolve from the intrinsic size alone,
+                            // a `.max_h(...)`/`.max_w(...)` image kept its
+                            // full layout width and only shrank at paint
+                            // time, stretching every container it sat in to
+                            // the image's full width. Scale the box down
+                            // proportionally instead, so what is laid out
+                            // matches what is painted.
+                            if sized_automatically {
+                                let rem = window.rem_size();
+                                let max_height = match style.max_size.height {
+                                    Length::Definite(DefiniteLength::Absolute(abs)) => {
+                                        Some(abs.to_pixels(rem).0)
+                                    }
+                                    _ => None,
+                                };
+                                let max_width = match style.max_size.width {
+                                    Length::Definite(DefiniteLength::Absolute(abs)) => {
+                                        Some(abs.to_pixels(rem).0)
+                                    }
+                                    _ => None,
+                                };
+                                let mut width = image_size.width.0;
+                                let mut height = image_size.height.0;
+                                if let Some(limit) = max_height {
+                                    if height > limit {
+                                        width *= limit / height;
+                                        height = limit;
+                                    }
+                                }
+                                if let Some(limit) = max_width {
+                                    if width > limit {
+                                        height *= limit / width;
+                                        width = limit;
+                                    }
+                                }
+                                style.size.width = Length::Definite(px(width).into());
+                                style.size.height = Length::Definite(px(height).into());
                             }
 
                             if global_id.is_some()
@@ -906,5 +949,72 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+
+    #[gpui::test]
+    fn max_height_scales_the_layout_proportionally(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        window.draw(point(px(0.), px(0.)), size(px(400.), px(400.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .max_h(px(50.))
+                .into_any_element()
+        });
+        let (painted_rect, scale_factor) = window.update(|window, _| {
+            (
+                window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("image should paint a sprite")
+                    .bounds,
+                window.scale_factor(),
+            )
+        });
+        // The box itself is 100×50, so the contain fit fills it from the
+        // origin; a full-width box would letterbox it to (50, 0).
+        assert_eq!(
+            (
+                painted_rect.origin.x.0,
+                painted_rect.origin.y.0,
+                painted_rect.size.width.0,
+                painted_rect.size.height.0,
+            ),
+            (0., 0., (100. * scale_factor) as f32, (50. * scale_factor) as f32),
+        );
+    }
+
+    #[gpui::test]
+    fn max_width_scales_the_layout_proportionally(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(300, 150);
+        window.draw(point(px(0.), px(0.)), size(px(400.), px(400.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .max_w(px(100.))
+                .into_any_element()
+        });
+        let (painted_rect, scale_factor) = window.update(|window, _| {
+            (
+                window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("image should paint a sprite")
+                    .bounds,
+                window.scale_factor(),
+            )
+        });
+        // Letterboxing inside a full-size box would paint at (0, 50).
+        assert_eq!(
+            (
+                painted_rect.origin.x.0,
+                painted_rect.origin.y.0,
+                painted_rect.size.width.0,
+                painted_rect.size.height.0,
+            ),
+            (0., 0., (100. * scale_factor) as f32, (50. * scale_factor) as f32),
+        );
     }
 }
