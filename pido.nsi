@@ -9,7 +9,7 @@
 Unicode true
 
 !define APP_NAME "pido"
-!define APP_VERSION "0.5.1"
+!define APP_VERSION "0.6.1"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 
 Name "${APP_NAME} ${APP_VERSION}"
@@ -41,12 +41,12 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 
 Section "Install"
   SetOutPath "$INSTDIR"
-  File "stage\pido-0.5.1-windows-x64\pido.exe"
-  File "stage\pido-0.5.1-windows-x64\LICENSE"
+  File "stage\pido-0.6.1-windows-x64\pido.exe"
+  File "stage\pido-0.6.1-windows-x64\LICENSE"
 
   ; The bundled pi goes in beside the exe, where pi_bundle_dir() looks.
   SetOutPath "$INSTDIR\pi-bundle"
-  File /r "stage\pido-0.5.1-windows-x64\pi-bundle\*.*"
+  File /r "stage\pido-0.6.1-windows-x64\pi-bundle\*.*"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "Software\${APP_NAME}" "InstallDir" $INSTDIR
