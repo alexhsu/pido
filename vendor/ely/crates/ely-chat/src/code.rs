@@ -249,7 +249,7 @@ impl RenderOnce for CodeBlock {
                                 // then keeps the frames going.
                                 window.on_mouse_event({
                                     let (select, chaser) = (select.clone(), chaser.clone());
-                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                    move |event: &MouseMoveEvent, phase, _window, cx| {
                                         if phase == DispatchPhase::Bubble {
                                             chase_drag(
                                                 &select,
