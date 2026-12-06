@@ -8,6 +8,7 @@ use gpui::{
 };
 
 mod cite;
+mod code;
 mod compose;
 mod history;
 mod welcome;

@@ -136,7 +136,7 @@ impl MarkdownRenderer {
     pub fn selectable_code(
         mut self,
         draw: impl Fn(ElementId, Option<SharedString>, SharedString, &CodeSelect) -> AnyElement
-            + 'static,
+        + 'static,
     ) -> Self {
         self.code_seated = Some(Rc::new(draw));
         self

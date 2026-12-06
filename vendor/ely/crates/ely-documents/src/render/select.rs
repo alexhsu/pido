@@ -67,6 +67,11 @@ impl Selection {
         (self.anchor.min(self.head), self.anchor.max(self.head))
     }
 
+    /// A drag extends the selection now.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
     /// The selected text, blocks joined by line ends.
     fn selected(&self) -> Option<String> {
         copied(&self.texts, self.span())
@@ -263,7 +268,36 @@ impl CodeSelect {
         let Some((state, at)) = &self.seat else {
             return;
         };
-        state.update(cx, |selection, _| selection.fill(*at, text.to_owned(), layout));
+        state.update(cx, |selection, _| {
+            selection.fill(*at, text.to_owned(), layout)
+        });
+    }
+
+    /// A drag extends the selection now.
+    pub fn dragging(&self, cx: &App) -> bool {
+        match &self.seat {
+            Some((state, _)) => state.read(cx).is_dragging(),
+            None => false,
+        }
+    }
+
+    /// Pulls the drag's head to `position`, as a move over the body does; a
+    /// box that pans under a still pointer keeps the selection going with it.
+    pub fn drag_to(&self, position: Point<Pixels>, cx: &mut App) {
+        let Some((state, _)) = &self.seat else {
+            return;
+        };
+        state.update(cx, |selection, cx| {
+            if !selection.dragging {
+                return;
+            }
+            if let Some(spot) = selection.spot(position)
+                && spot != selection.head
+            {
+                selection.head = spot;
+                cx.notify();
+            }
+        });
     }
 }
 
