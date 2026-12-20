@@ -13,8 +13,9 @@ use ely_gpui_component::menus::{DropdownMenu, Menu, MenuItem};
 use ely_gpui_component::primitives::IconName;
 use ely_gpui_component::theme::ActiveTheme;
 use gpui::{
-    AnyElement, App, ClipboardEntry, Entity, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+    AnyElement, App, ClipboardEntry, Entity, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px, relative,
 };
 
 use crate::i18n;
@@ -198,7 +199,7 @@ pub fn render(state: &Entity<AppState>, app: &mut PidoApp, cx: &App) -> impl Int
     // separate stop button appears while the agent runs, next to the
     // steer/follow-up pick that governs mid-run sends.
     let pill = model_pill(s, state.clone(), cx);
-    let mic = voice_mic(s, state.clone(), cx);
+    let mic = voice_mic(s, state.clone(), app.voice_focus.clone(), cx);
     let queue_pick = if streaming {
         let steer_state = state.clone();
         let follow_state = state.clone();
@@ -306,7 +307,13 @@ pub fn render(state: &Entity<AppState>, app: &mut PidoApp, cx: &App) -> impl Int
             );
             // The waveform/progress line hugs the field from above, like
             // the queued-messages row does.
-            if let Some(row) = voice_row(s, state.clone(), cx) {
+            let draft_focus = app
+                .slot()
+                .draft
+                .as_ref()
+                .map(|draft| draft.read(cx).focus().clone());
+            if let Some(row) = voice_row(s, state.clone(), app.voice_focus.clone(), draft_focus, cx)
+            {
                 input = input.above(row);
             }
             input
@@ -330,8 +337,14 @@ pub fn render(state: &Entity<AppState>, app: &mut PidoApp, cx: &App) -> impl Int
 /// The composer's mic button: starts and stops dictation, or offers the
 /// model download while it is missing. Busy states (downloading,
 /// transcribing) and a failed download read as disabled — the settings
-/// page owns the retry.
-fn voice_mic(s: &AppState, state: Entity<AppState>, cx: &App) -> IconButton {
+/// page owns the retry. A successful start moves focus onto the recording
+/// row, where the scoped Enter/Space bindings live.
+fn voice_mic(
+    s: &AppState,
+    state: Entity<AppState>,
+    voice_focus: FocusHandle,
+    cx: &App,
+) -> IconButton {
     let (recording, enabled, tooltip) = match s.voice_status() {
         voice::VoiceStatus::Recording { .. } => (true, true, i18n::t(cx, "voice_stop")),
         voice::VoiceStatus::Idle => (false, true, i18n::t(cx, "voice_record")),
@@ -360,17 +373,34 @@ fn voice_mic(s: &AppState, state: Entity<AppState>, cx: &App) -> IconButton {
     })
     .tooltip(tooltip)
     .disabled(!enabled)
-    .on_click(move |_, _, cx| click_state.update(cx, |s, cx| s.voice_mic_clicked(cx)))
+    .on_click(move |_, window, cx| {
+        click_state.update(cx, |s, cx| s.voice_mic_clicked(cx));
+        if matches!(voice::status(), voice::VoiceStatus::Recording { .. }) {
+            window.focus(&voice_focus, cx);
+        }
+    })
 }
 
 /// The line above the field while voice work runs: the live waveform with
 /// a cancel button while recording, or a quiet progress/transcribing note.
-fn voice_row(s: &AppState, state: Entity<AppState>, cx: &App) -> Option<AnyElement> {
+/// The recording row owns the keyboard while it exists — `key_context`
+/// arms the scoped Enter/Space bindings, and cancelling hands focus back
+/// to the field.
+fn voice_row(
+    s: &AppState,
+    state: Entity<AppState>,
+    voice_focus: FocusHandle,
+    draft_focus: Option<FocusHandle>,
+    cx: &App,
+) -> Option<AnyElement> {
     match s.voice_status() {
         voice::VoiceStatus::Recording { since } => {
             let cancel_state = state;
             Some(
                 div()
+                    .id("composer-voice-live")
+                    .key_context("VoiceRecording")
+                    .track_focus(&voice_focus)
                     .flex()
                     .items_center()
                     .gap_2()
@@ -383,8 +413,11 @@ fn voice_row(s: &AppState, state: Entity<AppState>, cx: &App) -> Option<AnyEleme
                         IconButton::new("composer-voice-cancel", IconName::X)
                             .variant(ButtonVariant::Ghost)
                             .tooltip(i18n::t(cx, "voice_cancel"))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 cancel_state.update(cx, |s, cx| s.voice_cancel(cx));
+                                if let Some(draft) = &draft_focus {
+                                    window.focus(draft, cx);
+                                }
                             }),
                     )
                     .into_any_element(),

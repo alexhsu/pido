@@ -21,3 +21,5 @@ pido-checksums.txt
 # Agent session files.
 /.acl-recovery/
 /.zcode/
+# Machine-local build config (temp paths pinned per machine).
+/.cargo/

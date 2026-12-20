@@ -22,7 +22,8 @@ actions!(
         ForkSession,
         ArchiveSession,
         Find,
-        Palette
+        Palette,
+        VoiceFinish
     ]
 );
 
@@ -142,6 +143,11 @@ pub struct PidoApp {
     snap_since: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
     snap_flip: std::rc::Rc<std::cell::Cell<u64>>,
     pub focus: FocusHandle,
+    /// Keyboard focus holder for the dictation row. While it is focused, the
+    /// scoped Enter/Space bindings (`VoiceRecording` context in main.rs)
+    /// are live, so those keys end the capture instead of typing into or
+    /// sending from the field underneath.
+    pub voice_focus: FocusHandle,
     /// The backing sessions. Slot zero exists from startup; opening a
     /// session that no slot holds grows the Vec, and the sidebar switches
     /// between them.
@@ -332,6 +338,7 @@ pub enum RightTab {
 impl PidoApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
+        let voice_focus = cx.focus_handle();
         // One scanner serves every slot the shell will ever hold.
         let scanner = std::sync::Arc::new(std::sync::Mutex::new(
             pi_rpc::sessions::SessionScanner::default(),
@@ -359,6 +366,7 @@ impl PidoApp {
             snap_since,
             snap_flip,
             focus,
+            voice_focus,
             slots: vec![SessionSlot::new(0, state)],
             active: 0,
             scanner,
@@ -1591,6 +1599,25 @@ impl Render for PidoApp {
                         }
                         if this.slot().state.read(cx).streaming {
                             this.slot().state.update(cx, |s, cx| s.stop(cx));
+                        }
+                    }))
+                    // Enter or Space while dictation records (the bindings
+                    // are scoped to the recording row's key context, so
+                    // typing is untouched): end the capture and give the
+                    // field its focus back, ready for the transcript or the
+                    // next keystroke.
+                    .on_action(cx.listener(|this, _: &VoiceFinish, window, cx| {
+                        if matches!(
+                            crate::voice::status(),
+                            crate::voice::VoiceStatus::Recording { .. }
+                        ) {
+                            this.slot()
+                                .state
+                                .update(cx, |s, cx| s.stop_and_transcribe(cx));
+                        }
+                        if let Some(draft) = this.slot().draft.clone() {
+                            let handle = draft.read(cx).focus().clone();
+                            window.focus(&handle, cx);
                         }
                     }))
                     .on_action(cx.listener(|this, _: &Find, window, cx| {

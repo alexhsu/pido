@@ -27,6 +27,11 @@ fn main() {
             ely_gpui_component::init(cx).expect("Ely failed to start");
             cx.bind_keys([
                 gpui::KeyBinding::new("escape", ui::app::Stop, None),
+                // Dictation: with focus on the recording row (its
+                // VoiceRecording key context), Enter and Space end the
+                // capture instead of reaching the field underneath.
+                gpui::KeyBinding::new("enter", ui::app::VoiceFinish, Some("VoiceRecording")),
+                gpui::KeyBinding::new("space", ui::app::VoiceFinish, Some("VoiceRecording")),
                 // The session menu's chords act on the open session.
                 gpui::KeyBinding::new("ctrl-alt-p", ui::app::PinSession, None),
                 gpui::KeyBinding::new("ctrl-alt-g", ui::app::RenameSession, None),
